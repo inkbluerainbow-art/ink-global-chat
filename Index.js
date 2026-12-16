@@ -1,4 +1,3 @@
-
 'use strict';
 
 // ============================================================
@@ -19,7 +18,8 @@ const ADMIN_USERNAME = 'inkbluerainbow';
 const ADMIN_API_KEY = String(process.env.ADMIN_API_KEY || '');
 
 // Arquivo de dados.
-// Para persistência, configure DATA_FILE em um disco persistente.
+// ATENÇÃO: no plano grátis do Render o disco é temporário. Bans e punições
+// são apagados quando o serviço reinicia ou faz novo deploy.
 const DATA_FILE = process.env.DATA_FILE ||
   path.join(__dirname, 'ink-chat-data.json');
 
@@ -42,6 +42,14 @@ let moderation = {
 };
 
 let saveQueue = Promise.resolve();
+
+// Evita que um erro solto derrube o servidor.
+process.on('unhandledRejection', error => {
+  console.error('[INK Chat] Promessa rejeitada:', error);
+});
+process.on('uncaughtException', error => {
+  console.error('[INK Chat] Erro não tratado:', error);
+});
 
 // ============================================================
 // UTILITÁRIOS
@@ -73,7 +81,7 @@ function sendJson(res, statusCode, data) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, x-admin-api-key'
   });
 
@@ -312,10 +320,12 @@ function getMute(username, userId) {
 // LEITURA DOS COMANDOS
 // ============================================================
 
+// A barra "/" é obrigatória: antes ela era opcional e uma mensagem
+// normal como "ban fulano" era tratada como comando de admin.
 function parseCommand(message) {
   const match = String(message || '')
     .trim()
-    .match(/^\/?(ban|unban|punição|punicao)\s+(\S+)(?:\s+(\d+))?\s*$/i);
+    .match(/^\/(ban|unban|punição|punicao)\s+(\S+)(?:\s+(\d+))?\s*$/i);
 
   if (!match) return null;
 
@@ -504,7 +514,7 @@ async function handleRequest(req, res) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, x-admin-api-key'
     });
 
@@ -516,13 +526,16 @@ async function handleRequest(req, res) {
     `http://${req.headers.host || 'localhost'}`
   );
 
+  // Monitores de uptime (como o UptimeRobot) costumam usar HEAD.
+  const isRead = req.method === 'GET' || req.method === 'HEAD';
+
   // ----------------------------------------------------------
-  // HEALTH
+  // RAIZ / HEALTH
   // ----------------------------------------------------------
 
   if (
-    req.method === 'GET' &&
-    url.pathname === '/health'
+    isRead &&
+    (url.pathname === '/' || url.pathname === '/health')
   ) {
     return sendJson(res, 200, {
       ok: true,
@@ -535,7 +548,7 @@ async function handleRequest(req, res) {
   // ----------------------------------------------------------
 
   if (
-    req.method === 'GET' &&
+    isRead &&
     url.pathname === '/get'
   ) {
     const now = Date.now();
