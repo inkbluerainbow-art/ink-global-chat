@@ -2,12 +2,10 @@
 {
   "name": "ink-global-chat",
   "version": "1.0.0",
-  "description": "ink Global Chat Server",
+  "description": "INK Global Chat Server",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
-  "dependencies": {
-    "express": "^5.1.0"
-  }
+  "dependencies": {}
 }
