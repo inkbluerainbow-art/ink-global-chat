@@ -3,7 +3,6 @@
 // ============================================================
 // INK GLOBAL CHAT | Render API
 // ADMIN: inkbluerainbow
-// COMANDOS: BAN / PUNIÇÃO / UNBAN
 // ============================================================
 
 const http = require('http');
