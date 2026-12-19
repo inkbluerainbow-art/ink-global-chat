@@ -386,7 +386,8 @@ async function executeCommand(command, sender) {
     messages = [];
     clearEpoch += 1;
 
-    addMessage('System', 0, `Chat limpo por ${sender}.`, true);
+    const marker = addMessage('System', 0, `Chat limpo por ${sender}.`, true);
+    marker.clear = true; // os clientes limpam a tela ao ver esta mensagem
 
     return {
       ok: true,
