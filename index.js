@@ -32,6 +32,7 @@ const serverStartTime = Date.now();
 
 let messages = [];
 let nextMessageId = 1;
+let clearEpoch = 0; // aumenta a cada /limpar; os clientes limpam a tela quando muda
 
 const onlineUsers = new Map();
 const lastMessageAt = new Map();
@@ -246,6 +247,30 @@ function findOnlineTarget(nick) {
   return null;
 }
 
+// Procura o alvo entre os online e, se não achar, entre quem já falou no chat
+// (assim dá para punir um amigo que falou algo e saiu em seguida).
+function findKnownTarget(nick) {
+  const online = findOnlineTarget(nick);
+  if (online) return online;
+
+  const wanted = normalizeName(nick);
+
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+
+    if (m.sender === 'System') continue;
+
+    if (
+      normalizeName(m.sender) === wanted ||
+      (m.senderId && String(m.senderId) === String(nick))
+    ) {
+      return { username: m.sender, userId: m.senderId };
+    }
+  }
+
+  return null;
+}
+
 function targetKeys(nick, onlineTarget) {
   const keys = [
     `name:${normalizeName(onlineTarget?.username || nick)}`
@@ -323,17 +348,23 @@ function getMute(username, userId) {
 // A barra "/" é obrigatória: antes ela era opcional e uma mensagem
 // normal como "ban fulano" era tratada como comando de admin.
 function parseCommand(message) {
-  const match = String(message || '')
-    .trim()
-    .match(/^\/(ban|unban|punição|punicao)\s+(\S+)(?:\s+(\d+))?\s*$/i);
+  const text = String(message || '').trim();
+
+  // /limpar (ou /clear): não precisa de nick.
+  if (/^\/(limpar|clear)\s*$/i.test(text)) {
+    return { action: 'limpar', nick: null, amount: undefined };
+  }
+
+  const match = text.match(
+    /^\/(ban|unban|punição|punicao|despunir|unpunicao|unpunição)\s+(\S+)(?:\s+(\d+))?\s*$/i
+  );
 
   if (!match) return null;
 
   let action = match[1].toLowerCase();
 
-  if (action === 'punição') {
-    action = 'punicao';
-  }
+  if (action === 'punição') action = 'punicao';
+  if (action === 'unpunicao' || action === 'unpunição') action = 'despunir';
 
   return {
     action,
@@ -347,7 +378,24 @@ function parseCommand(message) {
 // ============================================================
 
 async function executeCommand(command, sender) {
-  const onlineTarget = findOnlineTarget(command.nick);
+
+  // ----------------------------------------------------------
+  // LIMPAR CHAT (para todos)
+  // ----------------------------------------------------------
+
+  if (command.action === 'limpar') {
+    messages = [];
+    clearEpoch += 1;
+
+    addMessage('System', 0, `Chat limpo por ${sender}.`, true);
+
+    return {
+      ok: true,
+      message: 'Chat limpo para todos.'
+    };
+  }
+
+  const onlineTarget = findKnownTarget(command.nick);
 
   const username = onlineTarget?.username ||
     command.nick;
@@ -426,6 +474,44 @@ async function executeCommand(command, sender) {
     const result = removed
       ? `${username} foi desbanido do chat.`
       : `${username} não estava banido.`;
+
+    addMessage('System', 0, result, true);
+
+    return {
+      ok: true,
+      message: result
+    };
+  }
+
+  // ----------------------------------------------------------
+  // REMOVER PUNIÇÃO
+  // ----------------------------------------------------------
+
+  if (command.action === 'despunir') {
+    let removed = false;
+
+    for (const key of keys) {
+      if (moderation.mutes[key]) {
+        delete moderation.mutes[key];
+        removed = true;
+      }
+    }
+
+    for (const [key, record] of Object.entries(moderation.mutes)) {
+      if (
+        normalizeName(record.username) ===
+        normalizeName(command.nick)
+      ) {
+        delete moderation.mutes[key];
+        removed = true;
+      }
+    }
+
+    await persistState();
+
+    const result = removed
+      ? `${username} teve a punição removida e já pode falar de novo.`
+      : `${username} não estava punido.`;
 
     addMessage('System', 0, result, true);
 
@@ -562,8 +648,90 @@ async function handleRequest(req, res) {
     return sendJson(res, 200, {
       messages,
       activeCount: onlineUsers.size,
-      serverStartTime
+      serverStartTime,
+      clearEpoch
     });
+  }
+
+  // ----------------------------------------------------------
+  // ESTADO PARA O PAINEL DO ADMIN (amigos, banidos e punidos)
+  // ----------------------------------------------------------
+
+  if (
+    req.method === 'GET' &&
+    url.pathname === '/admin/state'
+  ) {
+    if (!safeKeyEquals(req.headers['x-admin-api-key'])) {
+      return sendJson(res, 401, {
+        ok: false,
+        error: 'Chave administrativa ausente ou inválida.'
+      });
+    }
+
+    const now = Date.now();
+    const people = new Map();
+
+    for (const user of onlineUsers.values()) {
+      people.set(normalizeName(user.username), {
+        username: user.username,
+        userId: String(user.userId || ''),
+        online: now - user.lastSeen <= ONLINE_TTL_MS
+      });
+    }
+
+    for (const m of messages) {
+      if (m.sender === 'System') continue;
+
+      const key = normalizeName(m.sender);
+
+      if (!people.has(key)) {
+        people.set(key, {
+          username: m.sender,
+          userId: String(m.senderId || ''),
+          online: false
+        });
+      }
+    }
+
+    const users = [...people.values()]
+      .filter(u => !isPrivileged(u.username))
+      .map(u => ({
+        ...u,
+        banned: Boolean(getBan(u.username, u.userId)),
+        muted: Boolean(getMute(u.username, u.userId))
+      }))
+      .sort((a, b) =>
+        Number(b.online) - Number(a.online) ||
+        a.username.localeCompare(b.username)
+      );
+
+    const seenBans = new Set();
+    const bans = [];
+
+    for (const record of Object.values(moderation.bans)) {
+      const key = normalizeName(record.username);
+      if (seenBans.has(key)) continue;
+      seenBans.add(key);
+      bans.push({ username: record.username });
+    }
+
+    const seenMutes = new Set();
+    const mutes = [];
+
+    for (const record of Object.values(moderation.mutes)) {
+      const key = normalizeName(record.username);
+      if (seenMutes.has(key) || Number(record.until) <= now) continue;
+      seenMutes.add(key);
+      mutes.push({
+        username: record.username,
+        minutesLeft: Math.max(
+          1,
+          Math.ceil((Number(record.until) - now) / 60_000)
+        )
+      });
+    }
+
+    return sendJson(res, 200, { ok: true, users, bans, mutes });
   }
 
   // ----------------------------------------------------------
@@ -589,6 +757,14 @@ async function handleRequest(req, res) {
         return sendJson(res, 400, {
           ok: false,
           error: 'Nome inválido.'
+        });
+      }
+
+      if (!isPrivileged(username) && getBan(username, userId)) {
+        return sendJson(res, 403, {
+          ok: false,
+          banned: true,
+          error: 'Você está banido do INK Global Chat.'
         });
       }
 
@@ -698,7 +874,7 @@ async function handleRequest(req, res) {
       if (message.startsWith('/')) {
         return sendJson(res, 400, {
           ok: false,
-          error: 'Comando desconhecido. Use /ban, /punicao ou /unban.'
+          error: 'Comando desconhecido. Use /ban, /unban, /punicao, /despunir ou /limpar.'
         });
       }
 
