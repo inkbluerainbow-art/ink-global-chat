@@ -391,6 +391,8 @@ async function executeCommand(command, sender) {
 
     return {
       ok: true,
+      cleared: true,
+      stored: messages.length, // mensagens que sobraram no servidor (só a de aviso)
       message: 'Chat limpo para todos.'
     };
   }
