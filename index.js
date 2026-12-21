@@ -1,1015 +1,1165 @@
-'use strict';
-
 // ============================================================
-// INK GLOBAL CHAT | Render API
-// ADMIN: inkbluerainbow
+// INK Global Chat — AdminChat (Servidor Node.js) v10.33.2
+// Deploy no Render como Web Service
 // ============================================================
 
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
+const express = require('express');
+const app = express();
+const PORT = process.env.PORT || 3000;
 
-const PORT = Number(process.env.PORT) || 3000;
+// ==== CONFIG ====
+const ADMIN_API_KEY = 'inktale';
 const ADMIN_USERNAME = 'inkbluerainbow';
 
-// Configure ADMIN_API_KEY na aba Environment do Render.
-const ADMIN_API_KEY = String(process.env.ADMIN_API_KEY || '');
-
-// Arquivo de dados.
-// ATENÇÃO: no plano grátis do Render o disco é temporário. Bans e punições
-// são apagados quando o serviço reinicia ou faz novo deploy.
-const DATA_FILE = process.env.DATA_FILE ||
-  path.join(__dirname, 'ink-chat-data.json');
-
+// ==== LIMITS ====
 const MAX_MESSAGES = 250;
-const MAX_BODY_BYTES = 32 * 1024;
-const ONLINE_TTL_MS = 20_000;
-const MESSAGE_COOLDOWN_MS = 900;
+const MAX_BODY_BYTES = 64 * 1024;
+const ONLINE_TTL_MS = 20000;
+const FX_MAX_PER_SENDER = 80;
+const NPC_MAX_PER_SENDER = 20;
+const ANIM_MAX_PER_SENDER = 15;
+const NPC_MAX_HP = 10000;
+const NPC_MAX_DAMAGE = 500;
+const DAMAGE_MAX_PER_EVENT = 500;
+const DAMAGE_MAX_PER_SECOND = 2000;
+const DAMAGE_COOLDOWN_MS = 200;
+const FX_MIN_POST_INTERVAL_MS = 120;
+const PENDING_ACTION_TTL_MS = 30000;
 
+// ==== STATE ====
+let messages = [];
+let msgIdx = 0;
+let events = [];
+let eventIdx = 0;
+
+// Online users: { [userId]: { name, uid, lastSeen, ts } }
+const onlineUsers = {};
+
+// All known users (for admin/state)
+const knownUsers = {};
+
+// NPC store: { [npcId]: { id, owner, hp, maxHp, alive, position, createdAt, damageLog } }
+const npcStore = {};
+
+// Damage tracking per sender
+const damageTracker = {};
+
+// FX rate limiting
+const fxRateLimit = {};
+const animRateLimit = {};
+
+// Pending actions: { [targetName]: [{ action, data, ts, from }] }
+const pendingActions = {};
+
+// Banned users: { [username]: { bannedAt, reason, by } }
+const bannedUsers = {};
+
+// Punished / Muted users: { [username]: { until, reason, by, type } }
+const punishedUsers = {};
+
+// Clear epoch (increments on each /limpar)
+let clearEpoch = 0;
+
+// Server start time
 const serverStartTime = Date.now();
 
-let messages = [];
-let nextMessageId = 1;
-let clearEpoch = 0; // aumenta a cada /limpar; os clientes limpam a tela quando muda
+// ==== MIDDLEWARE ====
+app.use(express.json({ limit: '64kb' }));
 
-const onlineUsers = new Map();
-const lastMessageAt = new Map();
-
-let moderation = {
-  bans: {},
-  mutes: {}
-};
-
-let saveQueue = Promise.resolve();
-
-// Evita que um erro solto derrube o servidor.
-process.on('unhandledRejection', error => {
-  console.error('[INK Chat] Promessa rejeitada:', error);
-});
-process.on('uncaughtException', error => {
-  console.error('[INK Chat] Erro não tratado:', error);
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, x-admin-api-key');
+  if (req.method === 'OPTIONS') return res.sendStatus(200);
+  next();
 });
 
-// ============================================================
-// UTILITÁRIOS
-// ============================================================
-
-function normalizeName(value) {
-  return String(value || '').trim().toLowerCase();
+// ==== HELPERS ====
+function now() {
+  return Date.now();
 }
 
-// Somente inkbluerainbow é administrador.
-function isPrivileged(username) {
-  return normalizeName(username) === ADMIN_USERNAME;
+function clampStr(s, maxLen) {
+  if (typeof s !== 'string') return '';
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
 }
 
-function safeKeyEquals(received) {
-  if (!ADMIN_API_KEY || !received) return false;
-
-  const a = Buffer.from(String(received));
-  const b = Buffer.from(ADMIN_API_KEY);
-
-  return a.length === b.length &&
-    crypto.timingSafeEqual(a, b);
+function isNumericArray(arr, minLen) {
+  return Array.isArray(arr) && arr.length >= minLen && arr.every(x => typeof x === 'number' && isFinite(x));
 }
 
-function sendJson(res, statusCode, data) {
-  const body = JSON.stringify(data);
-
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, x-admin-api-key'
-  });
-
-  res.end(body);
+function isValidCFrame(arr) {
+  return isNumericArray(arr, 12);
 }
 
-function readJson(req) {
-  return new Promise((resolve, reject) => {
-    let raw = '';
-    let size = 0;
-
-    req.setEncoding('utf8');
-
-    req.on('data', chunk => {
-      size += Buffer.byteLength(chunk);
-
-      if (size > MAX_BODY_BYTES) {
-        reject(Object.assign(
-          new Error('Corpo da requisição muito grande.'),
-          { statusCode: 413 }
-        ));
-
-        req.destroy();
-        return;
-      }
-
-      raw += chunk;
-    });
-
-    req.on('end', () => {
-      if (!raw) return resolve({});
-
-      try {
-        const parsed = JSON.parse(raw);
-
-        if (
-          !parsed ||
-          typeof parsed !== 'object' ||
-          Array.isArray(parsed)
-        ) {
-          throw new Error('JSON deve ser um objeto.');
-        }
-
-        resolve(parsed);
-      } catch (error) {
-        reject(Object.assign(
-          new Error('JSON inválido.'),
-          { statusCode: 400 }
-        ));
-      }
-    });
-
-    req.on('error', reject);
-  });
+function validateMotor6DJoint(name) {
+  const validJoints = [
+    'RootJoint', 'Neck', 'Left Shoulder', 'Right Shoulder', 'Left Hip', 'Right Hip',
+    'Root', 'Waist', 'LeftShoulder', 'RightShoulder', 'LeftElbow', 'RightElbow',
+    'LeftWrist', 'RightWrist', 'LeftHip', 'RightHip', 'LeftKnee', 'RightKnee',
+    'LeftAnkle', 'RightAnkle'
+  ];
+  return validJoints.includes(name);
 }
 
-// ============================================================
-// MENSAGENS
-// ============================================================
+function validateBodyPart(name) {
+  const validParts = [
+    'Head', 'Torso', 'Left Arm', 'Right Arm', 'Left Leg', 'Right Leg',
+    'HumanoidRootPart', 'UpperTorso', 'LowerTorso', 'LeftUpperArm', 'RightUpperArm',
+    'LeftLowerArm', 'RightLowerArm', 'LeftHand', 'RightHand',
+    'LeftUpperLeg', 'RightUpperLeg', 'LeftLowerLeg', 'RightLowerLeg',
+    'LeftFoot', 'RightFoot'
+  ];
+  return validParts.includes(name);
+}
 
-function addMessage(sender, senderId, message, isCommand = false) {
-  const entry = {
-    id: nextMessageId++,
-    sender: String(sender || 'Unknown'),
-    senderId: String(senderId || ''),
-    message: String(message || ''),
-    isCommand: Boolean(isCommand),
-    timestamp: Date.now()
+function validateHumanoidState(state) {
+  const validStates = [
+    'FallingDown', 'Running', 'RunningNoPhysics', 'StrafingNoPhysics',
+    'Climbing', 'Swimming', 'GettingUp', 'Jumping', 'Landed', 'Flying',
+    'Seated', 'PlatformStanding', 'Dead', 'Physics'
+  ];
+  return validStates.includes(state);
+}
+
+function validateBoneName(name) {
+  return typeof name === 'string' && /^[a-zA-Z0-9_\-]{1,40}$/.test(name);
+}
+
+function addMessage(sender, text, isSystem, extraData) {
+  msgIdx++;
+  const msg = {
+    idx: msgIdx,
+    sender: clampStr(sender, 50),
+    senderId: extraData && extraData.senderId ? clampStr(String(extraData.senderId), 20) : '0',
+    text: clampStr(text, 500),
+    ts: now(),
+    isSystem: !!isSystem,
+    clear: false,
+    data: extraData || null
   };
-
-  messages.push(entry);
-
+  messages.push(msg);
   if (messages.length > MAX_MESSAGES) {
     messages = messages.slice(-MAX_MESSAGES);
   }
-
-  return entry;
+  return msg;
 }
 
-// ============================================================
-// SALVAMENTO DOS BANIMENTOS E PUNIÇÕES
-// ============================================================
+function addEvent(evt) {
+  eventIdx++;
+  evt.idx = eventIdx;
+  evt.ts = now();
+  events.push(evt);
+  if (events.length > 2000) {
+    events = events.slice(-1500);
+  }
+  return evt;
+}
 
-function persistState() {
-  const snapshot = JSON.stringify({
-    moderation
-  }, null, 2);
+function addPendingAction(targetName, action, data, from) {
+  if (!pendingActions[targetName]) {
+    pendingActions[targetName] = [];
+  }
+  pendingActions[targetName].push({
+    action,
+    data: data || null,
+    ts: now(),
+    from: from || ADMIN_USERNAME
+  });
+}
 
-  saveQueue = saveQueue
-    .catch(() => {})
-    .then(async () => {
-      const directory = path.dirname(DATA_FILE);
+function cleanupOnline() {
+  const t = now();
+  for (const uid in onlineUsers) {
+    if (t - onlineUsers[uid].lastSeen > ONLINE_TTL_MS) {
+      delete onlineUsers[uid];
+    }
+  }
+}
 
-      await fs.promises.mkdir(directory, {
-        recursive: true
-      });
+function cleanupPendingActions() {
+  const t = now();
+  for (const target in pendingActions) {
+    pendingActions[target] = pendingActions[target].filter(a => t - a.ts < PENDING_ACTION_TTL_MS);
+    if (pendingActions[target].length === 0) {
+      delete pendingActions[target];
+    }
+  }
+}
 
-      const tempFile = `${DATA_FILE}.tmp`;
+function cleanupNPCs() {
+  const t = now();
+  for (const id in npcStore) {
+    const npc = npcStore[id];
+    if (!npc.alive && t - npc.createdAt > 60000) {
+      delete npcStore[id];
+    }
+    if (t - npc.createdAt > 300000) {
+      delete npcStore[id];
+    }
+  }
+}
 
-      await fs.promises.writeFile(
-        tempFile,
-        snapshot,
-        'utf8'
-      );
+function checkFXRate(senderId) {
+  const t = now();
+  if (!fxRateLimit[senderId]) {
+    fxRateLimit[senderId] = { lastPost: 0, count: 0, windowStart: t };
+  }
+  const r = fxRateLimit[senderId];
+  if (t - r.windowStart > 10000) {
+    r.windowStart = t;
+    r.count = 0;
+  }
+  if (t - r.lastPost < FX_MIN_POST_INTERVAL_MS) return false;
+  if (r.count >= FX_MAX_PER_SENDER) return false;
+  r.lastPost = t;
+  r.count++;
+  return true;
+}
 
-      await fs.promises.rename(
-        tempFile,
-        DATA_FILE
-      );
-    })
-    .catch(error => {
-      console.error(
-        '[INK Chat] Não foi possível salvar moderação:',
-        error.message
-      );
+function checkAnimRate(senderId) {
+  const t = now();
+  if (!animRateLimit[senderId]) {
+    animRateLimit[senderId] = { lastPost: 0, count: 0, windowStart: t };
+  }
+  const r = animRateLimit[senderId];
+  if (t - r.windowStart > 10000) {
+    r.windowStart = t;
+    r.count = 0;
+  }
+  if (t - r.lastPost < 50) return false;
+  if (r.count >= ANIM_MAX_PER_SENDER) return false;
+  r.lastPost = t;
+  r.count++;
+  return true;
+}
+
+function checkDamageRate(senderId, damage) {
+  const t = now();
+  if (!damageTracker[senderId]) {
+    damageTracker[senderId] = { timestamps: [], lastDamage: 0 };
+  }
+  const d = damageTracker[senderId];
+  if (t - d.lastDamage < DAMAGE_COOLDOWN_MS) return false;
+  if (damage > DAMAGE_MAX_PER_EVENT || damage <= 0) return false;
+  d.timestamps = d.timestamps.filter(ts => t - ts < 1000);
+  if (d.timestamps.length >= 10) return false;
+  d.lastDamage = t;
+  d.timestamps.push(t);
+  return true;
+}
+
+function isAdminKey(req) {
+  return req.headers['x-admin-api-key'] === ADMIN_API_KEY;
+}
+
+function isUserBanned(username) {
+  return !!bannedUsers[username];
+}
+
+function isUserPunished(username) {
+  const p = punishedUsers[username];
+  if (!p) return false;
+  if (p.until && now() > p.until) {
+    delete punishedUsers[username];
+    return false;
+  }
+  return true;
+}
+
+function fxCanView(senderUser, senderRole, viewerUser, viewerRole) {
+  if (senderRole === 'admin' && viewerRole === 'member') return true;
+  if (senderRole === 'member' && viewerRole === 'admin') return true;
+  if (senderRole === 'admin' && viewerRole === 'admin') return true;
+  return false;
+}
+
+function npcCanView(senderUser, viewerUser) {
+  return senderUser !== viewerUser;
+}
+
+function registerUser(username, userId) {
+  if (!username) return;
+  if (!knownUsers[username]) {
+    knownUsers[username] = {
+      username,
+      userId: userId || 0,
+      firstSeen: now(),
+      messageCount: 0
+    };
+  }
+}
+
+function getOnlineCount() {
+  return Object.keys(onlineUsers).length;
+}
+
+function buildUsersList() {
+  cleanupOnline();
+  const onlineNames = new Set();
+  for (const uid in onlineUsers) {
+    onlineNames.add(onlineUsers[uid].name);
+  }
+
+  const users = [];
+  const allNames = new Set([...Object.keys(knownUsers), ...onlineNames]);
+
+  for (const name of allNames) {
+    users.push({
+      username: name,
+      online: onlineNames.has(name),
+      banned: !!bannedUsers[name],
+      muted: !!punishedUsers[name]
     });
-
-  return saveQueue;
-}
-
-async function loadState() {
-  try {
-    const raw = await fs.promises.readFile(
-      DATA_FILE,
-      'utf8'
-    );
-
-    const saved = JSON.parse(raw);
-
-    if (saved && saved.moderation) {
-      moderation = {
-        bans: saved.moderation.bans || {},
-        mutes: saved.moderation.mutes || {}
-      };
-    }
-  } catch (error) {
-    if (error.code !== 'ENOENT') {
-      console.error(
-        '[INK Chat] Estado salvo não pôde ser carregado:',
-        error.message
-      );
-    }
-  }
-}
-
-// ============================================================
-// IDENTIFICAÇÃO DOS JOGADORES
-// ============================================================
-
-function findOnlineTarget(nick) {
-  const wanted = normalizeName(nick);
-
-  for (const user of onlineUsers.values()) {
-    if (
-      normalizeName(user.username) === wanted ||
-      String(user.userId) === String(nick)
-    ) {
-      return user;
-    }
   }
 
-  return null;
+  return users;
 }
 
-// Procura o alvo entre os online e, se não achar, entre quem já falou no chat
-// (assim dá para punir um amigo que falou algo e saiu em seguida).
-function findKnownTarget(nick) {
-  const online = findOnlineTarget(nick);
-  if (online) return online;
+function buildBansList() {
+  return Object.keys(bannedUsers).map(name => ({
+    username: name,
+    bannedAt: bannedUsers[name].bannedAt,
+    reason: bannedUsers[name].reason || '',
+    by: bannedUsers[name].by || ''
+  }));
+}
 
-  const wanted = normalizeName(nick);
+function buildMutesList() {
+  const t = now();
+  return Object.keys(punishedUsers)
+    .filter(name => !punishedUsers[name].until || punishedUsers[name].until > t)
+    .map(name => ({
+      username: name,
+      minutesLeft: punishedUsers[name].until ? Math.ceil((punishedUsers[name].until - t) / 60000) : 0,
+      type: punishedUsers[name].type || 'punish',
+      by: punishedUsers[name].by || ''
+    }));
+}
 
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
+// ==== ROUTES ====
 
-    if (m.sender === 'System') continue;
+// Health check
+app.get('/', (req, res) => {
+  res.json({
+    status: 'ok',
+    version: '10.33.2',
+    service: 'INK Global Chat',
+    uptime: process.uptime(),
+    messages: messages.length,
+    events: events.length,
+    online: getOnlineCount(),
+    npcs: Object.keys(npcStore).length
+  });
+});
 
-    if (
-      normalizeName(m.sender) === wanted ||
-      (m.senderId && String(m.senderId) === String(nick))
-    ) {
-      return { username: m.sender, userId: m.senderId };
-    }
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', version: '10.33.2' });
+});
+
+// ══════════════════════════════════════════════════════════════
+// GET /get — messages + events + online (CORRIGIDO)
+// ══════════════════════════════════════════════════════════════
+app.get('/get', (req, res) => {
+  cleanupOnline();
+  cleanupPendingActions();
+  cleanupNPCs();
+
+  const since = parseInt(req.query.since) || -1;
+  const user = clampStr(req.query.user || '', 50);
+  const uid = clampStr(req.query.uid || '', 20);
+
+  // Update online status
+  if (user && uid) {
+    onlineUsers[uid] = { name: user, uid, lastSeen: now(), ts: now() };
+    registerUser(user, uid);
   }
 
-  return null;
+  const viewerRole = (user === ADMIN_USERNAME) ? 'admin' : 'member';
+
+  // Filter messages since index
+  const newMessages = since >= 0
+    ? messages.filter(m => m.idx > since)
+    : messages.slice(-50);
+
+  // Filter events since index with visibility rules
+  const newEvents = events
+    .filter(e => e.idx > since)
+    .filter(e => {
+      if (e.user === user && e.t !== 'damage' && e.t !== 'action') return false;
+
+      const senderRole = (e.user === ADMIN_USERNAME) ? 'admin' : 'member';
+
+      if (e.t === 'fx' || e.t === 'effect') {
+        return fxCanView(e.user, senderRole, user, viewerRole);
+      }
+      if (e.t && e.t.startsWith('npc_')) {
+        return npcCanView(e.user, user);
+      }
+      if (e.t === 'damage') {
+        return e.target === user;
+      }
+      if (e.t && e.t.startsWith('anim_')) {
+        return e.user !== user;
+      }
+      if (e.t === 'action') {
+        return e.target === user;
+      }
+      return true;
+    })
+    .slice(-200);
+
+  // Build online list
+  const onlineList = {};
+  for (const uidKey in onlineUsers) {
+    const info = onlineUsers[uidKey];
+    onlineList[uidKey] = {
+      name: info.name,
+      uid: info.uid
+    };
+  }
+
+  res.json({
+    messages: newMessages,
+    events: newEvents,
+    idx: eventIdx,
+    msgIdx: msgIdx,
+    online: onlineList,
+    onlineCount: getOnlineCount(),
+    clearEpoch: clearEpoch,
+    serverStartTime: serverStartTime
+  });
+});
+
+// ══════════════════════════════════════════════════════════════
+// GET /admin/state — full state (CORRIGIDO: users/bans/mutes arrays)
+// ══════════════════════════════════════════════════════════════
+app.get('/admin/state', (req, res) => {
+  if (!isAdminKey(req)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  cleanupOnline();
+  cleanupPendingActions();
+  cleanupNPCs();
+
+  res.json({
+    users: buildUsersList(),
+    bans: buildBansList(),
+    mutes: buildMutesList(),
+    messages: messages,
+    events: events.slice(-500),
+    online: onlineUsers,
+    npcs: npcStore,
+    pendingActions: pendingActions,
+    clearEpoch: clearEpoch,
+    serverStartTime: serverStartTime,
+    stats: {
+      totalMessages: msgIdx,
+      totalEvents: eventIdx,
+      onlineCount: getOnlineCount(),
+      npcCount: Object.keys(npcStore).length,
+      bannedCount: Object.keys(bannedUsers).length,
+      punishedCount: Object.keys(punishedUsers).length,
+      knownUsers: Object.keys(knownUsers).length,
+      uptime: process.uptime()
+    }
+  });
+});
+
+// ══════════════════════════════════════════════════════════════
+// POST /send — messages + commands (CORRIGIDO)
+// ══════════════════════════════════════════════════════════════
+app.post('/send', (req, res) => {
+  const body = req.body || {};
+  const message = clampStr(body.message || '', 500);
+  const sender = clampStr(body.sender || '', 50);
+  const senderId = clampStr(String(body.senderId || ''), 20);
+  const isCommand = body.isCommand === true;
+
+  if (!message.trim() && !body.t) {
+    return res.status(400).json({ error: 'Missing message' });
+  }
+  if (!sender) {
+    return res.status(400).json({ error: 'Missing sender' });
+  }
+
+  // Register user
+  registerUser(sender, senderId);
+
+  // Update online
+  if (senderId) {
+    onlineUsers[senderId] = { name: sender, uid: senderId, lastSeen: now(), ts: now() };
+  }
+
+  // Check ban
+  if (isUserBanned(sender)) {
+    return res.status(403).json({ error: 'Banido do chat.', banned: true });
+  }
+
+  // Check if this is an event submission (FX/NPC/Damage/Anim)
+  if (body.t && body.t !== 'msg' && body.t !== 'message') {
+    return handleEventSubmission(sender, senderId, body, res);
+  }
+
+  // Check for commands
+  if (isCommand || message.startsWith('/')) {
+    return handleChatCommand(sender, message, body, res);
+  }
+
+  // Regular message
+  const msg = addMessage(sender, message, false, { senderId });
+  addEvent({ t: 'msg', user: sender, msg: message, senderId });
+
+  res.json({ ok: true, msg });
+});
+
+// ══════════════════════════════════════════════════════════════
+// POST /fx/events — FX/NPC/Damage/Anim event submission
+// ══════════════════════════════════════════════════════════════
+app.post('/fx/events', (req, res) => {
+  const body = req.body || {};
+  const evtType = clampStr(body.t || body.type || '', 30);
+  const user = clampStr(body.user || '', 50);
+  const uid = clampStr(String(body.uid || ''), 20);
+
+  if (!evtType || !user) {
+    return res.status(400).json({ error: 'Missing type or user' });
+  }
+
+  if (isUserBanned(user)) {
+    return res.status(403).json({ error: 'Banned' });
+  }
+
+  if (isUserPunished(user) && evtType !== 'msg' && evtType !== 'damage') {
+    return res.status(403).json({ error: 'Punished' });
+  }
+
+  if (uid) {
+    onlineUsers[uid] = { name: user, uid, lastSeen: now(), ts: now() };
+    registerUser(user, uid);
+  }
+
+  return handleEventSubmission(user, uid, body, res);
+});
+
+// ══════════════════════════════════════════════════════════════
+// POST /ping — returns pendingActions (CORRIGIDO)
+// ══════════════════════════════════════════════════════════════
+app.post('/ping', (req, res) => {
+  const body = req.body || {};
+  const user = clampStr(body.user || body.username || '', 50);
+  const uid = clampStr(String(body.uid || body.userId || ''), 20);
+
+  cleanupOnline();
+  cleanupPendingActions();
+
+  if (user && uid) {
+    onlineUsers[uid] = { name: user, uid, lastSeen: now(), ts: now() };
+    registerUser(user, uid);
+  }
+
+  // Get pending actions for this user
+  const actions = pendingActions[user] || [];
+  if (actions.length > 0) {
+    delete pendingActions[user];
+  }
+
+  res.json({
+    ok: true,
+    ts: now(),
+    pendingActions: actions,
+    banned: isUserBanned(user),
+    onlineCount: getOnlineCount(),
+    clearEpoch: clearEpoch
+  });
+});
+
+// ══════════════════════════════════════════════════════════════
+// GET /fx/poll — legacy compatibility
+// ══════════════════════════════════════════════════════════════
+app.get('/fx/poll', (req, res) => {
+  cleanupOnline();
+  const since = parseInt(req.query.since) || -1;
+  const user = clampStr(req.query.user || '', 50);
+  const uid = clampStr(String(req.query.uid || ''), 20);
+
+  if (user && uid) {
+    onlineUsers[uid] = { name: user, uid, lastSeen: now(), ts: now() };
+  }
+
+  const viewerRole = (user === ADMIN_USERNAME) ? 'admin' : 'member';
+  const newEvents = events
+    .filter(e => e.idx > since)
+    .filter(e => {
+      if (e.user === user) return false;
+      const senderRole = (e.user === ADMIN_USERNAME) ? 'admin' : 'member';
+      if (e.t === 'fx' || e.t === 'effect') {
+        return fxCanView(e.user, senderRole, user, viewerRole);
+      }
+      return true;
+    })
+    .slice(-100);
+
+  res.json({ events: newEvents, idx: eventIdx });
+});
+
+// ══════════════════════════════════════════════════════════════
+// EVENT SUBMISSION HANDLER (FX / NPC / Damage / Anim)
+// ══════════════════════════════════════════════════════════════
+function handleEventSubmission(user, uid, body, res) {
+  const evtType = clampStr(body.t || body.type || '', 30);
+
+  // ═══ FX EVENTS ═══
+  if (evtType === 'fx' || evtType === 'effect') {
+    if (!checkFXRate(uid || user)) {
+      return res.status(429).json({ error: 'Rate limited' });
+    }
+    const target = clampStr(body.target || 'self', 100);
+    const effect = clampStr(body.effect || '', 50);
+    if (target !== 'self' && !target.startsWith('char:')) {
+      return res.status(400).json({ error: 'Invalid target' });
+    }
+    addEvent({ t: 'fx', user, uid, target, effect, visual: true });
+    return res.json({ ok: true });
+  }
+
+  // ═══ NPC EVENTS ═══
+  if (evtType.startsWith('npc_')) {
+    return handleNPCEvent(evtType, user, uid, body, res);
+  }
+
+  // ═══ DAMAGE EVENTS ═══
+  if (evtType === 'damage') {
+    return handleDamageEvent(user, uid, body, res);
+  }
+
+  // ═══ ANIMATION EVENTS ═══
+  if (evtType.startsWith('anim_')) {
+    return handleAnimEvent(evtType, user, uid, body, res);
+  }
+
+  return res.status(400).json({ error: 'Unknown event type: ' + evtType });
 }
 
-function targetKeys(nick, onlineTarget) {
-  const keys = [
-    `name:${normalizeName(onlineTarget?.username || nick)}`
+// ══════════════════════════════════════════════════════════════
+// CHAT COMMAND HANDLER
+// ══════════════════════════════════════════════════════════════
+function handleChatCommand(user, text, reqBody, res) {
+  const isAdmin = user === ADMIN_USERNAME;
+  const parts = text.split(' ');
+  const cmd = parts[0].toLowerCase();
+  const target = parts[1] || '';
+  const arg = parts[2] || '';
+
+  // Only admin can use admin commands
+  const adminCmds = [
+    '/ban', '/unban', '/punicao', '/punir', '/punish',
+    '/despunir', '/unpunish', '/kill', '/fling', '/notools',
+    '/tp', '/freecam', '/unfreecam', '/limpar', '/clear', '/npcdamage'
   ];
 
-  const id = onlineTarget?.userId;
-
-  if (
-    id !== undefined &&
-    id !== null &&
-    String(id) !== ''
-  ) {
-    keys.push(`id:${String(id)}`);
+  if (!isAdmin && adminCmds.includes(cmd)) {
+    return res.status(403).json({ error: 'Só Admin usa comandos.' });
   }
 
-  if (/^\d+$/.test(String(nick))) {
-    keys.push(`id:${String(nick)}`);
-  }
+  switch (cmd) {
 
-  return [...new Set(keys)];
-}
+    // ═══ BAN ═══
+    case '/ban': {
+      if (!target) return res.status(400).json({ error: 'Falta nome.' });
+      if (target === ADMIN_USERNAME) return res.status(400).json({ error: 'Não pode banir admin.' });
 
-// ============================================================
-// VERIFICAÇÃO DE BAN
-// ============================================================
-
-function getBan(username, userId) {
-  const nameKey = `name:${normalizeName(username)}`;
-
-  const idKey = userId
-    ? `id:${String(userId)}`
-    : '';
-
-  return moderation.bans[nameKey] ||
-    (idKey && moderation.bans[idKey]) ||
-    null;
-}
-
-// ============================================================
-// VERIFICAÇÃO DE PUNIÇÃO
-// ============================================================
-
-function getMute(username, userId) {
-  const now = Date.now();
-
-  const nameKey = `name:${normalizeName(username)}`;
-
-  const idKey = userId
-    ? `id:${String(userId)}`
-    : '';
-
-  const mute = moderation.mutes[nameKey] ||
-    (idKey && moderation.mutes[idKey]) ||
-    null;
-
-  if (mute && Number(mute.until) <= now) {
-    delete moderation.mutes[nameKey];
-
-    if (idKey) {
-      delete moderation.mutes[idKey];
-    }
-
-    persistState();
-
-    return null;
-  }
-
-  return mute;
-}
-
-// ============================================================
-// LEITURA DOS COMANDOS
-// ============================================================
-
-// A barra "/" é obrigatória: antes ela era opcional e uma mensagem
-// normal como "ban fulano" era tratada como comando de admin.
-function parseCommand(message) {
-  const text = String(message || '').trim();
-
-  // /limpar (ou /clear): não precisa de nick.
-  if (/^\/(limpar|clear)\s*$/i.test(text)) {
-    return { action: 'limpar', nick: null, amount: undefined };
-  }
-
-  const match = text.match(
-    /^\/(ban|unban|punição|punicao|despunir|unpunicao|unpunição)\s+(\S+)(?:\s+(\d+))?\s*$/i
-  );
-
-  if (!match) return null;
-
-  let action = match[1].toLowerCase();
-
-  if (action === 'punição') action = 'punicao';
-  if (action === 'unpunicao' || action === 'unpunição') action = 'despunir';
-
-  return {
-    action,
-    nick: match[2],
-    amount: match[3]
-  };
-}
-
-// ============================================================
-// EXECUÇÃO DOS COMANDOS ADMINISTRATIVOS
-// ============================================================
-
-async function executeCommand(command, sender) {
-
-  // ----------------------------------------------------------
-  // LIMPAR CHAT (para todos)
-  // ----------------------------------------------------------
-
-  if (command.action === 'limpar') {
-    messages = [];
-    clearEpoch += 1;
-
-    const marker = addMessage('System', 0, `Chat limpo por ${sender}.`, true);
-    marker.clear = true; // os clientes limpam a tela ao ver esta mensagem
-
-    return {
-      ok: true,
-      cleared: true,
-      stored: messages.length, // mensagens que sobraram no servidor (só a de aviso)
-      message: 'Chat limpo para todos.'
-    };
-  }
-
-  const onlineTarget = findKnownTarget(command.nick);
-
-  const username = onlineTarget?.username ||
-    command.nick;
-
-  const keys = targetKeys(
-    command.nick,
-    onlineTarget
-  );
-
-  // Impede punir o administrador principal.
-  if (normalizeName(username) === ADMIN_USERNAME) {
-    return {
-      ok: false,
-      statusCode: 400,
-      error: 'O administrador principal não pode ser punido.'
-    };
-  }
-
-  // ----------------------------------------------------------
-  // BAN PERMANENTE
-  // ----------------------------------------------------------
-
-  if (command.action === 'ban') {
-    const record = {
-      username,
-      userId: onlineTarget?.userId
-        ? String(onlineTarget.userId)
-        : null,
-      by: sender,
-      at: Date.now()
-    };
-
-    for (const key of keys) {
-      moderation.bans[key] = record;
-    }
-
-    await persistState();
-
-    const result =
-      `${username} foi banido do INK Global Chat por ${sender}.`;
-
-    addMessage('System', 0, result, true);
-
-    return {
-      ok: true,
-      message: `${username} foi banido do chat.`
-    };
-  }
-
-  // ----------------------------------------------------------
-  // UNBAN
-  // ----------------------------------------------------------
-
-  if (command.action === 'unban') {
-    let removed = false;
-
-    for (const key of keys) {
-      if (moderation.bans[key]) {
-        delete moderation.bans[key];
-        removed = true;
-      }
-    }
-
-    for (const [key, record] of Object.entries(moderation.bans)) {
-      if (
-        normalizeName(record.username) ===
-        normalizeName(command.nick)
-      ) {
-        delete moderation.bans[key];
-        removed = true;
-      }
-    }
-
-    await persistState();
-
-    const result = removed
-      ? `${username} foi desbanido do chat.`
-      : `${username} não estava banido.`;
-
-    addMessage('System', 0, result, true);
-
-    return {
-      ok: true,
-      message: result
-    };
-  }
-
-  // ----------------------------------------------------------
-  // REMOVER PUNIÇÃO
-  // ----------------------------------------------------------
-
-  if (command.action === 'despunir') {
-    let removed = false;
-
-    for (const key of keys) {
-      if (moderation.mutes[key]) {
-        delete moderation.mutes[key];
-        removed = true;
-      }
-    }
-
-    for (const [key, record] of Object.entries(moderation.mutes)) {
-      if (
-        normalizeName(record.username) ===
-        normalizeName(command.nick)
-      ) {
-        delete moderation.mutes[key];
-        removed = true;
-      }
-    }
-
-    await persistState();
-
-    const result = removed
-      ? `${username} teve a punição removida e já pode falar de novo.`
-      : `${username} não estava punido.`;
-
-    addMessage('System', 0, result, true);
-
-    return {
-      ok: true,
-      message: result
-    };
-  }
-
-  // ----------------------------------------------------------
-  // PUNIÇÃO TEMPORÁRIA
-  // ----------------------------------------------------------
-
-  if (command.action === 'punicao') {
-    const minutes = Number(command.amount);
-
-    if (
-      !Number.isSafeInteger(minutes) ||
-      minutes < 1
-    ) {
-      return {
-        ok: false,
-        statusCode: 400,
-        error: 'Use /punicao Nick 1. O número representa minutos.'
+      bannedUsers[target] = {
+        bannedAt: now(),
+        reason: arg || 'Sem motivo',
+        by: user
       };
+
+      const msg = addMessage('System', target + ' foi banido por ' + user, true);
+      addEvent({ t: 'system', msg: target + ' foi banido.' });
+      return res.json({ ok: true, msg, message: target + ' banido.' });
     }
 
-    const durationMs = minutes * 60_000;
+    // ═══ UNBAN ═══
+    case '/unban': {
+      if (!target) return res.status(400).json({ error: 'Falta nome.' });
+      delete bannedUsers[target];
+      const msg = addMessage('System', target + ' foi desbanido por ' + user, true);
+      addEvent({ t: 'system', msg: target + ' foi desbanido.' });
+      return res.json({ ok: true, msg, message: target + ' desbanido.' });
+    }
 
-    if (
-      !Number.isSafeInteger(durationMs) ||
-      Date.now() + durationMs > 8.64e15
-    ) {
-      return {
-        ok: false,
-        statusCode: 400,
-        error: 'Número de minutos muito alto.'
+    // ═══ PUNISH (aliases: /punicao, /punir, /punish) ═══
+    case '/punicao':
+    case '/punir':
+    case '/punish': {
+      if (!target) return res.status(400).json({ error: 'Falta nome.' });
+      if (target === ADMIN_USERNAME) return res.status(400).json({ error: 'Não pode punir admin.' });
+
+      const minutes = parseInt(arg) || 5;
+      punishedUsers[target] = {
+        until: now() + (minutes * 60 * 1000),
+        reason: 'Punição',
+        by: user,
+        type: 'punish'
       };
+
+      const msg = addMessage('System', target + ' punido por ' + minutes + ' minutos', true);
+      addEvent({ t: 'system', msg: target + ' punido por ' + minutes + ' min.' });
+      return res.json({ ok: true, msg, message: target + ' punido por ' + minutes + ' min.' });
     }
 
-    const until = Date.now() + durationMs;
-
-    const record = {
-      username,
-      userId: onlineTarget?.userId
-        ? String(onlineTarget.userId)
-        : null,
-      by: sender,
-      at: Date.now(),
-      until,
-      minutes
-    };
-
-    for (const key of keys) {
-      moderation.mutes[key] = record;
+    // ═══ UNPUNISH (aliases: /despunir, /unpunish) ═══
+    case '/despunir':
+    case '/unpunish': {
+      if (!target) return res.status(400).json({ error: 'Falta nome.' });
+      delete punishedUsers[target];
+      const msg = addMessage('System', 'Punição removida de ' + target, true);
+      addEvent({ t: 'system', msg: 'Punição removida de ' + target + '.' });
+      return res.json({ ok: true, msg, message: 'Punição removida de ' + target + '.' });
     }
 
-    await persistState();
+    // ═══ KILL ═══
+    case '/kill': {
+      if (!target) return res.status(400).json({ error: 'Falta nome.' });
+      addPendingAction(target, 'kill', null, user);
+      const msg = addMessage('System', 'Kill em ' + target + ' por ' + user, true);
+      addEvent({ t: 'system', msg: 'Kill em ' + target + '.' });
+      return res.json({ ok: true, msg, message: 'Kill enviado para ' + target + '.' });
+    }
 
-    addMessage(
-      'System',
-      0,
-      `${username} recebeu punição de ${minutes} minuto(s) e não poderá enviar mensagens até o fim do prazo.`,
-      true
-    );
+    // ═══ FLING ═══
+    case '/fling': {
+      if (!target) return res.status(400).json({ error: 'Falta nome.' });
+      addPendingAction(target, 'fling', null, user);
+      const msg = addMessage('System', 'Fling em ' + target + ' por ' + user, true);
+      addEvent({ t: 'system', msg: 'Fling em ' + target + '.' });
+      return res.json({ ok: true, msg, message: 'Fling enviado para ' + target + '.' });
+    }
 
-    return {
-      ok: true,
-      message: `${username} está sem poder enviar mensagens por ${minutes} minuto(s).`
-    };
+    // ═══ NOTOOLS ═══
+    case '/notools': {
+      if (!target) return res.status(400).json({ error: 'Falta nome.' });
+      addPendingAction(target, 'notools', null, user);
+      const msg = addMessage('System', 'NoTools em ' + target + ' por ' + user, true);
+      addEvent({ t: 'system', msg: 'NoTools em ' + target + '.' });
+      return res.json({ ok: true, msg, message: 'NoTools enviado para ' + target + '.' });
+    }
+
+    // ═══ TP ═══
+    case '/tp': {
+      if (!target) return res.status(400).json({ error: 'Falta nome.' });
+
+      // CFrame comes in reqBody.data
+      const cfData = reqBody && reqBody.data && reqBody.data.cframe;
+      if (cfData && isValidCFrame(cfData)) {
+        addPendingAction(target, 'tp', { cframe: cfData }, user);
+      } else {
+        addPendingAction(target, 'tp', null, user);
+      }
+
+      const msg = addMessage('System', 'TP ' + target + ' até ' + user, true);
+      addEvent({ t: 'system', msg: 'TP ' + target + ' até ' + user + '.' });
+      return res.json({ ok: true, msg, message: 'TP enviado para ' + target + '.' });
+    }
+
+    // ═══ FREECAM ═══
+    case '/freecam': {
+      if (!target) return res.status(400).json({ error: 'Falta nome.' });
+      const minutes = parseInt(arg) || 1;
+      const durationSec = minutes * 60;
+      addPendingAction(target, 'freecam', { duration: durationSec }, user);
+
+      punishedUsers[target] = {
+        until: now() + (durationSec * 1000),
+        reason: 'FreeCam punishment',
+        by: user,
+        type: 'freecam'
+      };
+
+      const msg = addMessage('System', 'FreeCam ' + target + ' por ' + minutes + ' min', true);
+      addEvent({ t: 'system', msg: 'FreeCam ' + target + ' por ' + minutes + ' min.' });
+      return res.json({ ok: true, msg, message: 'FreeCam enviado para ' + target + '.' });
+    }
+
+    // ═══ UNFREECAM ═══
+    case '/unfreecam': {
+      if (!target) return res.status(400).json({ error: 'Falta nome.' });
+      addPendingAction(target, 'unfreecam', null, user);
+      delete punishedUsers[target];
+      const msg = addMessage('System', 'FreeCam removido de ' + target, true);
+      addEvent({ t: 'system', msg: 'FreeCam removido de ' + target + '.' });
+      return res.json({ ok: true, msg, message: 'FreeCam removido de ' + target + '.' });
+    }
+
+    // ═══ LIMPAR / CLEAR ═══
+    case '/limpar':
+    case '/clear': {
+      clearEpoch++;
+      messages = [];
+      msgIdx = 0;
+      events = [];
+      eventIdx = 0;
+      const msg = addMessage('System', 'Chat limpo por ' + user, true);
+      msg.clear = true;
+      addEvent({ t: 'system', msg: 'Chat limpo.' });
+      return res.json({ ok: true, msg, message: 'Chat limpo.' });
+    }
+
+    // ═══ NPC DAMAGE (from NPC touch detection) ═══
+    case '/npcdamage': {
+      // /npcdamage targetName damage npcId
+      const damageTarget = target;
+      const damage = parseInt(arg) || 10;
+      const npcId = parts[3] || '';
+
+      if (!damageTarget) return res.status(400).json({ error: 'Falta nome.' });
+
+      // Validate NPC
+      if (npcId && npcStore[npcId] && !npcStore[npcId].alive) {
+        return res.status(404).json({ error: 'NPC morto.' });
+      }
+
+      if (damage <= 0 || damage > NPC_MAX_DAMAGE) {
+        return res.status(400).json({ error: 'Dano inválido.' });
+      }
+
+      // Rate limit
+      if (!checkDamageRate(user + '_npc', damage)) {
+        return res.status(429).json({ error: 'Rate limited.' });
+      }
+
+      addEvent({
+        t: 'damage',
+        user,
+        target: damageTarget,
+        damage,
+        npcId: npcId || null
+      });
+
+      return res.json({ ok: true, message: 'Dano ' + damage + ' em ' + damageTarget + '.' });
+    }
+
+    default: {
+      // Unknown command — treat as regular message
+      const msg = addMessage(user, text, false, { senderId: reqBody.senderId });
+      addEvent({ t: 'msg', user, msg: text });
+      return res.json({ ok: true, msg });
+    }
   }
-
-  return {
-    ok: false,
-    statusCode: 400,
-    error: 'Comando desconhecido.'
-  };
 }
 
-// ============================================================
-// ROTAS DO SERVIDOR
-// ============================================================
+// ══════════════════════════════════════════════════════════════
+// NPC EVENT HANDLER
+// ══════════════════════════════════════════════════════════════
+function handleNPCEvent(evtType, user, uid, body, res) {
+  const npcId = clampStr(body.npcId || body.id || '', 50);
 
-async function handleRequest(req, res) {
+  switch (evtType) {
+    case 'npc_create': {
+      if (!npcId) return res.status(400).json({ error: 'Missing npcId' });
 
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, x-admin-api-key'
-    });
-
-    return res.end();
-  }
-
-  const url = new URL(
-    req.url,
-    `http://${req.headers.host || 'localhost'}`
-  );
-
-  // Monitores de uptime (como o UptimeRobot) costumam usar HEAD.
-  const isRead = req.method === 'GET' || req.method === 'HEAD';
-
-  // ----------------------------------------------------------
-  // RAIZ / HEALTH
-  // ----------------------------------------------------------
-
-  if (
-    isRead &&
-    (url.pathname === '/' || url.pathname === '/health')
-  ) {
-    return sendJson(res, 200, {
-      ok: true,
-      service: 'INK Global Chat'
-    });
-  }
-
-  // ----------------------------------------------------------
-  // GET CHAT
-  // ----------------------------------------------------------
-
-  if (
-    isRead &&
-    url.pathname === '/get'
-  ) {
-    const now = Date.now();
-
-    for (const [key, user] of onlineUsers.entries()) {
-      if (now - user.lastSeen > ONLINE_TTL_MS) {
-        onlineUsers.delete(key);
-      }
-    }
-
-    return sendJson(res, 200, {
-      messages,
-      activeCount: onlineUsers.size,
-      serverStartTime,
-      clearEpoch
-    });
-  }
-
-  // ----------------------------------------------------------
-  // ESTADO PARA O PAINEL DO ADMIN (amigos, banidos e punidos)
-  // ----------------------------------------------------------
-
-  if (
-    req.method === 'GET' &&
-    url.pathname === '/admin/state'
-  ) {
-    if (!safeKeyEquals(req.headers['x-admin-api-key'])) {
-      return sendJson(res, 401, {
-        ok: false,
-        error: 'Chave administrativa ausente ou inválida.'
-      });
-    }
-
-    const now = Date.now();
-    const people = new Map();
-
-    for (const user of onlineUsers.values()) {
-      people.set(normalizeName(user.username), {
-        username: user.username,
-        userId: String(user.userId || ''),
-        online: now - user.lastSeen <= ONLINE_TTL_MS
-      });
-    }
-
-    for (const m of messages) {
-      if (m.sender === 'System') continue;
-
-      const key = normalizeName(m.sender);
-
-      if (!people.has(key)) {
-        people.set(key, {
-          username: m.sender,
-          userId: String(m.senderId || ''),
-          online: false
-        });
-      }
-    }
-
-    const users = [...people.values()]
-      .filter(u => !isPrivileged(u.username))
-      .map(u => ({
-        ...u,
-        banned: Boolean(getBan(u.username, u.userId)),
-        muted: Boolean(getMute(u.username, u.userId))
-      }))
-      .sort((a, b) =>
-        Number(b.online) - Number(a.online) ||
-        a.username.localeCompare(b.username)
-      );
-
-    const seenBans = new Set();
-    const bans = [];
-
-    for (const record of Object.values(moderation.bans)) {
-      const key = normalizeName(record.username);
-      if (seenBans.has(key)) continue;
-      seenBans.add(key);
-      bans.push({ username: record.username });
-    }
-
-    const seenMutes = new Set();
-    const mutes = [];
-
-    for (const record of Object.values(moderation.mutes)) {
-      const key = normalizeName(record.username);
-      if (seenMutes.has(key) || Number(record.until) <= now) continue;
-      seenMutes.add(key);
-      mutes.push({
-        username: record.username,
-        minutesLeft: Math.max(
-          1,
-          Math.ceil((Number(record.until) - now) / 60_000)
-        )
-      });
-    }
-
-    return sendJson(res, 200, { ok: true, users, bans, mutes });
-  }
-
-  // ----------------------------------------------------------
-  // PING
-  // ----------------------------------------------------------
-
-  if (
-    req.method === 'POST' &&
-    url.pathname === '/ping'
-  ) {
-    try {
-      const body = await readJson(req);
-
-      const username = String(
-        body.username || ''
-      ).trim().slice(0, 32);
-
-      const userId = String(
-        body.userId || ''
-      ).trim().slice(0, 24);
-
-      if (!username) {
-        return sendJson(res, 400, {
-          ok: false,
-          error: 'Nome inválido.'
-        });
+      const senderNPCs = Object.values(npcStore).filter(n => n.owner === user && n.alive);
+      if (senderNPCs.length >= NPC_MAX_PER_SENDER) {
+        return res.status(429).json({ error: 'NPC limit reached' });
       }
 
-      if (!isPrivileged(username) && getBan(username, userId)) {
-        return sendJson(res, 403, {
-          ok: false,
-          banned: true,
-          error: 'Você está banido do INK Global Chat.'
-        });
+      const hp = Math.min(Math.max(parseInt(body.hp) || 100, 1), NPC_MAX_HP);
+      const maxHp = Math.min(Math.max(parseInt(body.maxHp) || hp, 1), NPC_MAX_HP);
+      const position = isNumericArray(body.position, 3) ? body.position : [0, 0, 0];
+
+      npcStore[npcId] = {
+        id: npcId,
+        owner: user,
+        hp,
+        maxHp,
+        alive: true,
+        position,
+        createdAt: now(),
+        damageLog: []
+      };
+
+      addEvent({ t: 'npc_create', user, uid, npcId, hp, maxHp, position });
+      return res.json({ ok: true, npcId });
+    }
+
+    case 'npc_damage': {
+      if (!npcId) return res.status(400).json({ error: 'Missing npcId' });
+      const npc = npcStore[npcId];
+      if (!npc || !npc.alive) {
+        return res.status(404).json({ error: 'NPC not found or dead' });
       }
 
-      onlineUsers.set(
-        normalizeName(username),
-        {
-          username,
-          userId,
-          lastSeen: Date.now()
-        }
-      );
+      const damage = parseInt(body.damage) || 0;
+      if (damage <= 0 || damage > NPC_MAX_DAMAGE) {
+        return res.status(400).json({ error: 'Invalid damage' });
+      }
 
-      return sendJson(res, 200, {
-        ok: true,
-        activeCount: onlineUsers.size
+      const t = now();
+      npc.damageLog = npc.damageLog.filter(d => t - d.ts < 1000);
+      const totalLastSec = npc.damageLog.reduce((s, d) => s + d.amount, 0);
+      if (totalLastSec + damage > DAMAGE_MAX_PER_SECOND) {
+        return res.status(429).json({ error: 'Damage rate limited' });
+      }
+
+      npc.damageLog.push({ ts: t, amount: damage, by: user });
+      npc.hp = Math.max(0, npc.hp - damage);
+
+      if (npc.hp <= 0) {
+        npc.alive = false;
+      }
+
+      addEvent({
+        t: 'npc_damage',
+        user,
+        uid,
+        npcId,
+        damage,
+        newHp: npc.hp,
+        alive: npc.alive
       });
 
-    } catch (error) {
-      return sendJson(
-        res,
-        error.statusCode || 400,
-        {
-          ok: false,
-          error: error.message
-        }
-      );
+      return res.json({ ok: true, npcHp: npc.hp, alive: npc.alive });
     }
-  }
 
-  // ----------------------------------------------------------
-  // SEND
-  // ----------------------------------------------------------
-
-  if (
-    req.method === 'POST' &&
-    url.pathname === '/send'
-  ) {
-    try {
-      const body = await readJson(req);
-
-      const sender = String(
-        body.sender || ''
-      ).trim().slice(0, 32);
-
-      const senderId = String(
-        body.senderId || ''
-      ).trim().slice(0, 24);
-
-      const message = String(
-        body.message || ''
-      ).trim();
-
-      if (!sender || !message) {
-        return sendJson(res, 400, {
-          ok: false,
-          error: 'Remetente ou mensagem vazia.'
-        });
+    case 'npc_move': {
+      if (!npcId) return res.status(400).json({ error: 'Missing npcId' });
+      const npc = npcStore[npcId];
+      if (!npc || !npc.alive) {
+        return res.status(404).json({ error: 'NPC not found or dead' });
       }
 
-      if (message.length > 500) {
-        return sendJson(res, 413, {
-          ok: false,
-          error: 'A mensagem ultrapassou 500 caracteres.'
-        });
+      const position = isNumericArray(body.position, 3) ? body.position : null;
+      if (!position) {
+        return res.status(400).json({ error: 'Invalid position' });
       }
 
-      // ------------------------------------------------------
-      // COMANDOS ADMINISTRATIVOS
-      // ------------------------------------------------------
-
-      const command = parseCommand(message);
-
-      if (command) {
-
-        if (!safeKeyEquals(
-          req.headers['x-admin-api-key']
-        )) {
-          return sendJson(res, 401, {
-            ok: false,
-            error: 'Chave administrativa ausente ou inválida.'
-          });
-        }
-
-        if (!isPrivileged(sender)) {
-          return sendJson(res, 403, {
-            ok: false,
-            error: 'Somente inkbluerainbow pode executar comandos administrativos.'
-          });
-        }
-
-        const result = await executeCommand(
-          command,
-          sender
-        );
-
-        return sendJson(
-          res,
-          result.statusCode || 200,
-          result
-        );
+      if (npc.owner !== user) {
+        return res.status(403).json({ error: 'Not NPC owner' });
       }
 
-      // ------------------------------------------------------
-      // COMANDOS DESCONHECIDOS
-      // ------------------------------------------------------
-
-      if (message.startsWith('/')) {
-        return sendJson(res, 400, {
-          ok: false,
-          error: 'Comando desconhecido. Use /ban, /unban, /punicao, /despunir ou /limpar.'
-        });
-      }
-
-      // ------------------------------------------------------
-      // VERIFICAR BAN
-      // ------------------------------------------------------
-
-      const ban = getBan(
-        sender,
-        senderId
-      );
-
-      if (ban) {
-        return sendJson(res, 403, {
-          ok: false,
-          error: 'Você está banido do INK Global Chat.'
-        });
-      }
-
-      // ------------------------------------------------------
-      // VERIFICAR PUNIÇÃO
-      // ------------------------------------------------------
-
-      const mute = getMute(
-        sender,
-        senderId
-      );
-
-      if (mute) {
-        const remaining = Math.max(
-          1,
-          Math.ceil(
-            (Number(mute.until) - Date.now()) / 60_000
-          )
-        );
-
-        return sendJson(res, 403, {
-          ok: false,
-          error: `Você está de punição. Restam aproximadamente ${remaining} minuto(s).`
-        });
-      }
-
-      // ------------------------------------------------------
-      // ANTI-SPAM
-      // ------------------------------------------------------
-
-      const userKey = normalizeName(sender);
-      const now = Date.now();
-
-      const last = lastMessageAt.get(userKey) || 0;
-
-      if (now - last < MESSAGE_COOLDOWN_MS) {
-        return sendJson(res, 429, {
-          ok: false,
-          error: 'Aguarde antes de enviar outra mensagem.'
-        });
-      }
-
-      lastMessageAt.set(userKey, now);
-
-      addMessage(
-        sender,
-        senderId,
-        message,
-        false
-      );
-
-      return sendJson(res, 200, {
-        ok: true
-      });
-
-    } catch (error) {
-      return sendJson(
-        res,
-        error.statusCode || 400,
-        {
-          ok: false,
-          error: error.message || 'Erro ao processar mensagem.'
-        }
-      );
+      npc.position = position;
+      addEvent({ t: 'npc_move', user, uid, npcId, position });
+      return res.json({ ok: true });
     }
+
+    case 'npc_delete': {
+      if (!npcId) return res.status(400).json({ error: 'Missing npcId' });
+      const npc = npcStore[npcId];
+      if (!npc) {
+        return res.status(404).json({ error: 'NPC not found' });
+      }
+
+      if (npc.owner !== user && user !== ADMIN_USERNAME) {
+        return res.status(403).json({ error: 'Not NPC owner' });
+      }
+
+      npc.alive = false;
+      delete npcStore[npcId];
+      addEvent({ t: 'npc_delete', user, uid, npcId });
+      return res.json({ ok: true });
+    }
+
+    default:
+      return res.status(400).json({ error: 'Unknown NPC event: ' + evtType });
   }
-
-  // ----------------------------------------------------------
-  // ROTA NÃO ENCONTRADA
-  // ----------------------------------------------------------
-
-  return sendJson(res, 404, {
-    ok: false,
-    error: 'Rota não encontrada.'
-  });
 }
 
-// ============================================================
-// INICIAR SERVIDOR
-// ============================================================
+// ══════════════════════════════════════════════════════════════
+// DAMAGE EVENT HANDLER
+// ══════════════════════════════════════════════════════════════
+function handleDamageEvent(user, uid, body, res) {
+  const target = clampStr(body.target || '', 50);
+  const damage = parseInt(body.damage) || 0;
 
-loadState().finally(() => {
-
-  const server = http.createServer(
-    (req, res) => {
-      handleRequest(req, res).catch(error => {
-
-        console.error(
-          '[INK Chat] Erro inesperado:',
-          error
-        );
-
-        if (!res.headersSent) {
-          sendJson(res, 500, {
-            ok: false,
-            error: 'Erro interno do servidor.'
-          });
-        } else {
-          res.end();
-        }
-
-      });
+  if (!target) {
+    return res.status(400).json({ error: 'Missing target' });
+  }
+  if (damage <= 0 || damage > DAMAGE_MAX_PER_EVENT) {
+    return res.status(400).json({ error: 'Invalid damage amount' });
+  }
+  if (target === user) {
+    return res.status(400).json({ error: 'Cannot damage self' });
+  }
+  if (!checkDamageRate(uid || user, damage)) {
+    return res.status(429).json({ error: 'Damage rate limited' });
+  }
+  if (body.npcId) {
+    const npc = npcStore[body.npcId];
+    if (!npc || !npc.alive) {
+      return res.status(404).json({ error: 'NPC not found or dead' });
     }
-  );
+  }
 
-  server.listen(PORT, '0.0.0.0', () => {
-
-    console.log(
-      `[INK Chat] API online na porta ${PORT}.`
-    );
-
-    if (!ADMIN_API_KEY) {
-      console.warn(
-        '[INK Chat] ADMIN_API_KEY não configurada: comandos administrativos estão desativados.'
-      );
-    }
-
+  addEvent({
+    t: 'damage',
+    user,
+    uid,
+    target,
+    damage,
+    npcId: body.npcId || null
   });
 
+  return res.json({ ok: true });
+}
+
+// ══════════════════════════════════════════════════════════════
+// ANIMATION EVENT HANDLER
+// ══════════════════════════════════════════════════════════════
+function handleAnimEvent(evtType, user, uid, body, res) {
+  if (!checkAnimRate(uid || user)) {
+    return res.status(429).json({ error: 'Animation rate limited' });
+  }
+
+  switch (evtType) {
+    case 'anim_play': {
+      const animId = clampStr(body.animId || body.id || '', 30);
+      if (!animId || !/^\d+$/.test(animId)) {
+        return res.status(400).json({ error: 'Invalid animation ID' });
+      }
+      addEvent({
+        t: 'anim_play',
+        user,
+        uid,
+        animId,
+        looped: !!body.looped,
+        speed: Math.min(Math.max(parseFloat(body.speed) || 1, 0.1), 10)
+      });
+      return res.json({ ok: true });
+    }
+
+    case 'anim_cframe': {
+      const keyframes = body.keyframes;
+      if (!Array.isArray(keyframes) || keyframes.length === 0) {
+        return res.status(400).json({ error: 'Missing keyframes' });
+      }
+      if (keyframes.length > 60) {
+        return res.status(400).json({ error: 'Too many keyframes (max 60)' });
+      }
+
+      let partCount = 0;
+      for (const kf of keyframes) {
+        if (!kf.parts || typeof kf.parts !== 'object') {
+          return res.status(400).json({ error: 'Invalid keyframe parts' });
+        }
+        for (const partName in kf.parts) {
+          if (!validateBodyPart(partName)) {
+            return res.status(400).json({ error: 'Invalid body part: ' + partName });
+          }
+          if (!isValidCFrame(kf.parts[partName])) {
+            return res.status(400).json({ error: 'Invalid CFrame for part: ' + partName });
+          }
+          partCount++;
+        }
+        if (kf.duration !== undefined && (typeof kf.duration !== 'number' || kf.duration < 0 || kf.duration > 5)) {
+          return res.status(400).json({ error: 'Invalid keyframe duration' });
+        }
+      }
+      if (partCount > 1800) {
+        return res.status(400).json({ error: 'Too many part-keyframe entries' });
+      }
+
+      addEvent({ t: 'anim_cframe', user, uid, keyframes });
+      return res.json({ ok: true });
+    }
+
+    case 'anim_motor6d': {
+      const joint = clampStr(body.joint || '', 50);
+      const transform = body.transform;
+      if (!validateMotor6DJoint(joint)) {
+        return res.status(400).json({ error: 'Invalid Motor6D joint: ' + joint });
+      }
+      if (!isValidCFrame(transform)) {
+        return res.status(400).json({ error: 'Invalid transform CFrame' });
+      }
+      addEvent({ t: 'anim_motor6d', user, uid, joint, transform });
+      return res.json({ ok: true });
+    }
+
+    case 'anim_bone': {
+      const boneName = body.boneName;
+      const transform = body.transform;
+      if (!validateBoneName(boneName)) {
+        return res.status(400).json({ error: 'Invalid bone name' });
+      }
+      if (!isValidCFrame(transform)) {
+        return res.status(400).json({ error: 'Invalid transform CFrame' });
+      }
+      addEvent({ t: 'anim_bone', user, uid, boneName, transform });
+      return res.json({ ok: true });
+    }
+
+    case 'anim_humanoid_state': {
+      const state = clampStr(body.state || '', 30);
+      if (!validateHumanoidState(state)) {
+        return res.status(400).json({ error: 'Invalid humanoid state: ' + state });
+      }
+      addEvent({ t: 'anim_humanoid_state', user, uid, state });
+      return res.json({ ok: true });
+    }
+
+    case 'anim_position': {
+      const cframe = body.cframe;
+      const velocity = body.velocity;
+      if (!isValidCFrame(cframe)) {
+        return res.status(400).json({ error: 'Invalid CFrame' });
+      }
+      if (velocity && !isNumericArray(velocity, 3)) {
+        return res.status(400).json({ error: 'Invalid velocity' });
+      }
+      addEvent({ t: 'anim_position', user, uid, cframe, velocity: velocity || [0, 0, 0] });
+      return res.json({ ok: true });
+    }
+
+    case 'anim_stop': {
+      addEvent({ t: 'anim_stop', user, uid });
+      return res.json({ ok: true });
+    }
+
+    case 'anim_update': {
+      addEvent({ t: 'anim_update', user, uid, data: body.data || null });
+      return res.json({ ok: true });
+    }
+
+    case 'anim_clear': {
+      addEvent({ t: 'anim_clear', user, uid });
+      return res.json({ ok: true });
+    }
+
+    default:
+      return res.status(400).json({ error: 'Unknown anim event: ' + evtType });
+  }
+}
+
+// ══════════════════════════════════════════════════════════════
+// CLEANUP INTERVAL
+// ══════════════════════════════════════════════════════════════
+setInterval(() => {
+  cleanupOnline();
+  cleanupPendingActions();
+  cleanupNPCs();
+
+  const t = now();
+  for (const key in fxRateLimit) {
+    if (t - fxRateLimit[key].windowStart > 60000) delete fxRateLimit[key];
+  }
+  for (const key in animRateLimit) {
+    if (t - animRateLimit[key].windowStart > 60000) delete animRateLimit[key];
+  }
+  for (const key in damageTracker) {
+    if (damageTracker[key].timestamps.length === 0 && t - damageTracker[key].lastDamage > 60000) {
+      delete damageTracker[key];
+    }
+  }
+}, 30000);
+
+// ══════════════════════════════════════════════════════════════
+// START SERVER
+// ══════════════════════════════════════════════════════════════
+app.listen(PORT, () => {
+  console.log(`[INK Global Chat] AdminChat server running on port ${PORT}`);
+  console.log(`[INK Global Chat] Version: 10.33.2`);
+  console.log(`[INK Global Chat] Admin: ${ADMIN_USERNAME}`);
+  console.log(`[INK Global Chat] API Key: ${ADMIN_API_KEY}`);
 });
