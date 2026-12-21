@@ -1,440 +1,329 @@
-// INK GLOBAL CHAT - Server (Render)
-const express = require('express');
+const express = require("express");
+const cors = require("cors");
+
 const app = express();
-app.use(express.json({ limit: '64kb' }));
+app.use(cors());
+app.use(express.json({ limit: "1mb" }));
 
-const ADMIN = process.env.ADMIN_USERNAME || 'inkbluerainbow';
-const KEY = process.env.ADMIN_API_KEY || 'inktale';
-
-let msgIdx = 0, evtIdx = 0, clearEp = 0;
-const MSGS = [], EVTS = [], USERS = new Map(), PENDING = new Map();
-const BANS = new Map();       // uid -> { username, userId, ts }
-const MUTES = new Map();      // uid -> { username, userId, until }
-const MONITOR = new Map();    // viewerUid -> Set(targetUid)
-const VIEWERS = new Set();    // admin uids with global monitor-all
-const REPORTERS = new Set();  // uids that must send reports
-const REPORTS = [];           // recent client state reports (not pushed to chat)
-const startTime = Date.now();
-
-const MAX_MSGS = 250, MAX_REPORTS = 200;
-const ONLINE_TTL = 20000, PENDING_TTL = 30000, REPORT_TTL = 15000;
-
-function isAdminName(u) { return u === ADMIN; }
-function isAdminReq(r) { return r.headers['x-admin-api-key'] === KEY; }
-
-function trackUser(user, uid) {
-    if (!user) return;
-    const key = String(uid || user);
-    USERS.set(key, { username: String(user), userId: uid || key, lastSeen: Date.now() });
-}
-
-function onlineCount() {
-    let c = 0;
-    const now = Date.now();
-    for (const [, u] of USERS) if (now - u.lastSeen < ONLINE_TTL) c++;
-    return c;
-}
-
-function addMsg(sender, senderId, text, isSystem, isCommand) {
-    msgIdx++;
-    const m = {
-        id: msgIdx,
-        idx: msgIdx,
-        sender: String(sender),
-        senderId: senderId ?? 0,
-        message: String(text).slice(0, 500),
-        text: String(text).slice(0, 500),
-        ts: Date.now(),
-        isSystem: !!isSystem,
-        isCommand: !!isCommand
-    };
-    MSGS.push(m);
-    if (MSGS.length > MAX_MSGS) MSGS.shift();
-    return m;
-}
-
-function getPending(uid) {
-    const key = String(uid || '');
-    const arr = PENDING.get(key) || [];
-    const now = Date.now();
-    const valid = arr.filter(a => now - a.ts < PENDING_TTL);
-    if (valid.length > 0) PENDING.set(key, valid);
-    else PENDING.delete(key);
-    return valid;
-}
-
-function addPending(uid, type, data) {
-    if (!uid) return;
-    const key = String(uid);
-    if (!PENDING.has(key)) PENDING.set(key, []);
-    PENDING.get(key).push({ type, data: data || null, ts: Date.now() });
-}
-
-function findUserEntry(name) {
-    const lower = String(name || '').toLowerCase();
-    for (const [uid, u] of USERS) {
-        if (String(u.username).toLowerCase() === lower) return { uid, user: u };
-    }
-    return null;
-}
-
-function cleanupMutes() {
-    const now = Date.now();
-    for (const [uid, m] of MUTES.entries()) {
-        if (m.until <= now) MUTES.delete(uid);
-    }
-}
-
-function cleanupReports() {
-    const now = Date.now();
-    while (REPORTS.length > 0 && (now - REPORTS[0].ts > REPORT_TTL || REPORTS.length > MAX_REPORTS)) {
-        REPORTS.shift();
-    }
-}
-
-function recomputeReporters() {
-    REPORTERS.clear();
-    if (VIEWERS.size > 0) {
-        for (const [uid] of USERS) REPORTERS.add(uid);
-        return;
-    }
-    for (const [, targets] of MONITOR.entries()) {
-        for (const tUid of targets) REPORTERS.add(tUid);
-    }
-}
-
-function shouldReport(uid) {
-    return REPORTERS.has(String(uid || ''));
-}
-
-// ============ ROUTES ============
-
-app.get('/', (req, res) => res.json({ ok: true, name: 'INK Global Chat', online: onlineCount() }));
-app.get('/health', (req, res) => res.json({ ok: true, online: onlineCount() }));
-
-// GET messages + events (sem vazar telemetria de monitor para o chat)
-app.get('/get', (req, res) => {
-    const since = parseInt(req.query.since, 10) || 0;
-    const evtSince = parseInt(req.query.eventSince, 10) || 0;
-    const user = req.query.user || '';
-    const uid = req.query.uid || '';
-    if (user) trackUser(user, uid);
-
-    cleanupMutes();
-    cleanupReports();
-
-    const msgs = MSGS.filter(m => m.idx > since).slice(-50);
-    const evts = EVTS.filter(e => e.idx > evtSince).slice(-50);
-
-    res.json({
-        ok: true,
-        messages: msgs,
-        events: evts,
-        activeCount: onlineCount(),
-        onlineCount: onlineCount(),
-        clearEpoch: clearEp,
-        serverStartTime: startTime
-    });
-});
-
-// SEND message or command
-app.post('/send', (req, res) => {
-    const body = req.body || {};
-    const sender = body.sender;
-    const senderId = body.senderId;
-    const message = body.message;
-    const isCommand = body.isCommand;
-
-    if (!sender || !message) return res.status(400).json({ ok: false, error: 'Missing fields' });
-    const uid = String(senderId || sender);
-    trackUser(sender, uid);
-    cleanupMutes();
-
-    const text = String(message).slice(0, 500);
-    const cmdMode = isCommand || text.startsWith('/');
-
-    if (BANS.has(uid) && !cmdMode) {
-        return res.status(403).json({ ok: false, error: 'Você está banido do chat.' });
-    }
-
-    const mute = MUTES.get(uid);
-    if (mute && mute.until > Date.now() && !cmdMode) {
-        const mins = Math.max(1, Math.ceil((mute.until - Date.now()) / 60000));
-        return res.status(429).json({ ok: false, error: `Punido por mais ${mins} min.` });
-    }
-
-    if (cmdMode && text.startsWith('/')) return handleCmd(sender, uid, text, req, res);
-
-    const msg = addMsg(sender, uid, text, false, false);
-    res.json({ ok: true, msg });
-});
-
-function handleCmd(sender, senderId, text, req, res) {
-    const parts = text.trim().split(/\s+/);
-    const cmd = (parts[0] || '').toLowerCase();
-    const target = parts[1] || '';
-    const admin = isAdminName(sender) || isAdminReq(req);
-
-    if (!admin) {
-        return res.status(403).json({ ok: false, error: 'Sem permissão' });
-    }
-
-    const found = findUserEntry(target);
-    const tUid = found ? found.uid : null;
-    const tName = found ? found.user.username : target;
-
-    // ===== MODERAÇÃO =====
-    if (['/punir', '/punicao', '/punish'].includes(cmd)) {
-        if (!target) return res.json({ ok: false, error: 'Especifique jogador' });
-        const minutes = Math.max(1, parseInt(parts[2], 10) || 5);
-        const targetKey = tUid || target;
-        MUTES.set(targetKey, { username: tName, userId: targetKey, until: Date.now() + minutes * 60000 });
-        addPending(tUid, 'punish', { minutes });
-        const msg = addMsg('System', 0, `⚠ ${tName} punido por ${minutes} min`, true, true);
-        return res.json({ ok: true, msg, message: `Punição: ${tName} (${minutes}m)` });
-    }
-
-    if (['/despunir', '/unpunish'].includes(cmd)) {
-        if (!target) return res.json({ ok: false, error: 'Especifique jogador' });
-        for (const [k, v] of MUTES.entries()) {
-            if (k === tUid || v.username.toLowerCase() === target.toLowerCase()) MUTES.delete(k);
-        }
-        addPending(tUid, 'unpunish');
-        const msg = addMsg('System', 0, `✅ Punição removida: ${tName}`, true, true);
-        return res.json({ ok: true, msg, message: `Despunido: ${tName}` });
-    }
-
-    if (['/ban', '/banir'].includes(cmd)) {
-        if (target.toLowerCase() === ADMIN.toLowerCase()) return res.json({ ok: false, error: 'Não pode banir admin' });
-        if (!tUid) return res.json({ ok: false, error: 'Jogador não encontrado' });
-        BANS.set(tUid, { username: tName, userId: tUid, ts: Date.now() });
-        addPending(tUid, 'ban');
-        const msg = addMsg('System', 0, `🚫 ${tName} banido`, true, true);
-        return res.json({ ok: true, msg, message: `Banido: ${tName}` });
-    }
-
-    if (['/unban', '/desbanir'].includes(cmd)) {
-        if (!target) return res.json({ ok: false, error: 'Especifique jogador' });
-        for (const [k, v] of BANS.entries()) {
-            if (k === tUid || v.username.toLowerCase() === target.toLowerCase()) BANS.delete(k);
-        }
-        addPending(tUid, 'unban');
-        const msg = addMsg('System', 0, `✅ ${tName} desbanido`, true, true);
-        return res.json({ ok: true, msg, message: `Desbanido: ${tName}` });
-    }
-
-    if (cmd === '/limpar' || cmd === '/clear') {
-        clearEp++;
-        MSGS.length = 0;
-        msgIdx = 0;
-        const msg = addMsg('System', 0, '🗑 Chat limpo', true, true);
-        return res.json({ ok: true, cleared: true, msg, message: 'Chat limpo!' });
-    }
-
-    // ===== AÇÕES =====
-    if (cmd === '/kill') {
-        if (!tUid) return res.json({ ok: false, error: 'Jogador não encontrado' });
-        addPending(tUid, 'kill');
-        const msg = addMsg('System', 0, `💀 ${tName} eliminado`, true, true);
-        return res.json({ ok: true, msg, message: `Kill: ${tName}` });
-    }
-
-    if (cmd === '/fling') {
-        if (!tUid) return res.json({ ok: false, error: 'Jogador não encontrado' });
-        addPending(tUid, 'fling');
-        const msg = addMsg('System', 0, `🌪 ${tName} arremessado`, true, true);
-        return res.json({ ok: true, msg, message: `Fling: ${tName}` });
-    }
-
-    if (cmd === '/notools') {
-        if (!tUid) return res.json({ ok: false, error: 'Jogador não encontrado' });
-        addPending(tUid, 'notools');
-        const msg = addMsg('System', 0, `🔧 Tools removidas: ${tName}`, true, true);
-        return res.json({ ok: true, msg, message: `NoTools: ${tName}` });
-    }
-
-    if (cmd === '/tp') {
-        if (!tUid) return res.json({ ok: false, error: 'Jogador não encontrado' });
-        const cf = (req.body.data && req.body.data.cframe) || null;
-        addPending(tUid, 'tp', { cframe: cf });
-        const msg = addMsg('System', 0, `📍 ${tName} teleportado`, true, true);
-        return res.json({ ok: true, msg, message: `TP: ${tName}` });
-    }
-
-    if (cmd === '/freecam') {
-        if (!tUid) return res.json({ ok: false, error: 'Jogador não encontrado' });
-        const min = parseInt(parts[2], 10) || 5;
-        addPending(tUid, 'freecam', { duration: min * 60 });
-        const msg = addMsg('System', 0, `🎥 FreeCam ${min}min: ${tName}`, true, true);
-        return res.json({ ok: true, msg, message: `FreeCam: ${tName} (${min}min)` });
-    }
-
-    if (cmd === '/unfreecam') {
-        if (!tUid) return res.json({ ok: false, error: 'Jogador não encontrado' });
-        addPending(tUid, 'unfreecam');
-        const msg = addMsg('System', 0, `🛑 FreeCam removido: ${tName}`, true, true);
-        return res.json({ ok: true, msg, message: `UnFreeCam: ${tName}` });
-    }
-
-    if (cmd === '/dano') {
-        if (!tUid) return res.json({ ok: false, error: 'Jogador não encontrado' });
-        const dmg = parseInt(parts[2], 10) || 50;
-        addPending(tUid, 'damage', { damage: dmg });
-        const msg = addMsg('System', 0, `💥 ${dmg} dano: ${tName}`, true, true);
-        return res.json({ ok: true, msg, message: `Dano: ${dmg} em ${tName}` });
-    }
-
-    if (cmd === '/a') {
-        const msg = addMsg('System', 0, `[ADMIN] ${parts.slice(1).join(' ')}`, true, true);
-        return res.json({ ok: true, msg });
-    }
-
-    return res.status(400).json({ ok: false, error: 'Comando desconhecido' });
-}
-
-// PING (aceita user/uid e username/userId)
-app.post('/ping', (req, res) => {
-    const body = req.body || {};
-    const user = body.user || body.username;
-    const uid = String(body.uid || body.userId || user || '');
-    if (!user) return res.status(400).json({ ok: false });
-
-    trackUser(user, uid);
-    cleanupMutes();
-
-    if (BANS.has(uid)) {
-        return res.status(403).json({ ok: false, banned: true, error: 'Banido' });
-    }
-
-    if (VIEWERS.size > 0) {
-        for (const [k] of USERS) REPORTERS.add(k);
-    }
-
-    const pending = getPending(uid);
-    res.json({
-        ok: true,
-        onlineCount: onlineCount(),
-        pendingActions: pending,
-        banned: false,
-        clearEpoch: clearEp,
-        sendReport: shouldReport(uid)
-    });
-});
-
-// MONITOR individual (admin only - Ver Tudo)
-app.post('/monitor', (req, res) => {
-    const body = req.body || {};
-    if (!isAdminReq(req) && !isAdminName(body.admin)) {
-        return res.status(403).json({ ok: false, error: 'Sem permissão' });
-    }
-
-    const adminUid = String(body.adminUid || ADMIN);
-    const targetUid = body.targetUid ? String(body.targetUid) : null;
-    const active = !!body.active;
-
-    if (!MONITOR.has(adminUid)) MONITOR.set(adminUid, new Set());
-    const set = MONITOR.get(adminUid);
-
-    if (active && targetUid) {
-        set.add(targetUid);
-    } else if (targetUid) {
-        set.delete(targetUid);
-    } else if (!active) {
-        set.clear();
-    }
-
-    recomputeReporters();
-    res.json({ ok: true, active });
-});
-
-// MONITOR ALL (admin only - Ver Todos toggle)
-app.post('/monitor-all', (req, res) => {
-    const body = req.body || {};
-    if (!isAdminReq(req) && !isAdminName(body.admin)) {
-        return res.status(403).json({ ok: false, error: 'Sem permissão' });
-    }
-
-    const adminUid = String(body.adminUid || ADMIN);
-    const active = !!body.active;
-
-    if (active) VIEWERS.add(adminUid);
-    else VIEWERS.delete(adminUid);
-
-    recomputeReporters();
-    res.json({ ok: true, active });
-});
-
-// REPORT (client state - armazenado sem poluir /get)
-app.post('/report', (req, res) => {
-    const body = req.body || {};
-    const data = body.data;
-    if (!data) return res.status(400).json({ ok: false });
-
-    cleanupReports();
-    REPORTS.push({
-        ts: Date.now(),
-        type: body.reportType || 'all',
-        uid: String(data.uid || ''),
-        user: String(data.user || ''),
-        data
-    });
-
-    res.json({ ok: true });
-});
-
-// ADMIN STATE
-app.get('/admin/state', (req, res) => {
-    if (!isAdminReq(req)) return res.status(403).json({ ok: false, error: 'Sem permissão' });
-
-    cleanupMutes();
-    const now = Date.now();
-    const users = [];
-    for (const [uid, u] of USERS) {
-        const mute = MUTES.get(uid);
-        users.push({
-            username: u.username,
-            userId: uid,
-            online: now - u.lastSeen < ONLINE_TTL,
-            banned: BANS.has(uid),
-            muted: !!(mute && mute.until > now)
-        });
-    }
-
-    const mutes = [];
-    for (const [, m] of MUTES) {
-        if (m.until > now) {
-            mutes.push({
-                username: m.username,
-                userId: m.userId,
-                minutesLeft: Math.max(1, Math.ceil((m.until - now) / 60000))
-            });
-        }
-    }
-
-    const bans = [];
-    for (const [, b] of BANS) {
-        bans.push({ username: b.username, userId: b.userId });
-    }
-
-    res.json({
-        ok: true,
-        users,
-        bans,
-        mutes,
-        messages: MSGS.slice(-50),
-        events: EVTS.slice(-50),
-        online: onlineCount(),
-        monitoring: [...MONITOR.entries()].map(([k, v]) => ({ admin: k, targets: [...v] })),
-        viewers: [...VIEWERS],
-        clearEpoch: clearEp,
-        serverStartTime: startTime
-    });
-});
-
-// START
 const PORT = process.env.PORT || 3000;
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME || "inkbluerainbow";
+const ADMIN_API_KEY = process.env.ADMIN_API_KEY || "inktale";
+const ONLINE_TTL_MS = 25000;
+
+const serverStartTime = Date.now();
+let clearEpoch = 1;
+let nextMsgId = 1;
+let nextEventIdx = 1;
+
+const messages = []; // { id, sender, senderId, message, isCommand, clear, ts }
+const events = [];   // { idx, user, t, target, damage, animationId, cframe, ts }
+const users = new Map(); // key: username -> { username, userId, lastSeen, banned, mutedUntil, pendingActions, sendReport }
+const monitors = new Map(); // targetUid/username -> { admin, adminUid, active, ts }
+let monitorAllActive = false;
+let monitorAllAdmin = null;
+const reports = []; // { user, uid, reportType, data, ts }
+
+function isAdminRequest(req, sender) {
+  const key = req.headers["x-admin-api-key"];
+  if (key && key === ADMIN_API_KEY) return true;
+  return sender === ADMIN_USERNAME;
+}
+
+function getOrCreateUser(username, userId) {
+  const key = String(username || "").trim();
+  if (!key) return null;
+  let u = users.get(key);
+  if (!u) {
+    u = {
+      username: key,
+      userId: String(userId || ""),
+      lastSeen: Date.now(),
+      banned: false,
+      mutedUntil: 0,
+      pendingActions: [],
+      sendReport: false
+    };
+    users.set(key, u);
+  } else {
+    if (userId) u.userId = String(userId);
+    u.lastSeen = Date.now();
+  }
+  return u;
+}
+
+function findUserByName(name) {
+  const target = String(name || "").trim().toLowerCase();
+  for (const u of users.values()) {
+    if (u.username.toLowerCase() === target) return u;
+  }
+  return null;
+}
+
+function pushMessage(sender, senderId, message, isCommand = false, clear = false) {
+  const msg = {
+    id: nextMsgId++,
+    sender: String(sender || "System"),
+    senderId: String(senderId || "0"),
+    message: String(message || ""),
+    isCommand: Boolean(isCommand),
+    clear: Boolean(clear),
+    ts: Date.now()
+  };
+  messages.push(msg);
+  if (messages.length > 200) messages.splice(0, messages.length - 200);
+  return msg;
+}
+
+function queueAction(targetUser, action) {
+  targetUser.pendingActions.push(action);
+}
+
+app.get("/", (_req, res) => {
+  res.json({ ok: true, service: "ink-global-chat", serverStartTime });
+});
+
+app.post("/ping", (req, res) => {
+  const username = req.body?.username || req.body?.user;
+  const userId = req.body?.userId ?? req.body?.uid ?? "";
+  if (!username) return res.status(400).json({ ok: false, error: "username obrigatório" });
+
+  const u = getOrCreateUser(username, userId);
+  if (u.banned) {
+    return res.status(403).json({ ok: false, banned: true, error: "Banido" });
+  }
+
+  const pendingActions = u.pendingActions.splice(0, u.pendingActions.length);
+  const shouldSendReport = u.sendReport || monitorAllActive;
+  u.sendReport = false;
+
+  const now = Date.now();
+  let onlineCount = 0;
+  for (const entry of users.values()) {
+    if (now - entry.lastSeen <= ONLINE_TTL_MS) onlineCount++;
+  }
+
+  return res.json({
+    ok: true,
+    onlineCount,
+    banned: false,
+    clearEpoch,
+    pendingActions,
+    sendReport: shouldSendReport
+  });
+});
+
+app.get("/get", (req, res) => {
+  const since = Number(req.query.since || 0);
+  const now = Date.now();
+  let activeCount = 0;
+  for (const u of users.values()) {
+    if (now - u.lastSeen <= ONLINE_TTL_MS) activeCount++;
+  }
+
+  const filteredMessages = since > 0 ? messages.filter((m) => m.id > since) : messages.slice(-60);
+  const filteredEvents = since > 0 ? events.filter((e) => e.idx > since) : events.slice(-30);
+
+  return res.json({
+    ok: true,
+    activeCount,
+    clearEpoch,
+    serverStartTime,
+    messages: filteredMessages,
+    events: filteredEvents
+  });
+});
+
+app.post("/send", (req, res) => {
+  const sender = String(req.body?.sender || "").trim();
+  const senderId = String(req.body?.senderId ?? "");
+  const message = String(req.body?.message || "").trim();
+  const isCommand = Boolean(req.body?.isCommand);
+  const extraData = req.body?.data || null;
+
+  if (!sender || !message) {
+    return res.status(400).json({ ok: false, error: "Mensagem vazia" });
+  }
+
+  const senderUser = getOrCreateUser(sender, senderId);
+  const now = Date.now();
+
+  if (!isCommand && senderUser?.banned) {
+    return res.status(403).json({ ok: false, banned: true, error: "Banido" });
+  }
+  if (!isCommand && senderUser?.mutedUntil && now < senderUser.mutedUntil) {
+    const secs = Math.ceil((senderUser.mutedUntil - now) / 1000);
+    return res.status(429).json({ ok: false, error: `Silenciado por ${secs}s` });
+  }
+
+  if (isCommand || message.startsWith("/")) {
+    if (!isAdminRequest(req, sender)) {
+      return res.status(403).json({ ok: false, error: "Sem permissão de admin" });
+    }
+
+    const parts = message.trim().split(/\s+/);
+    const cmd = parts[0].toLowerCase();
+    const arg1 = parts[1] || "";
+    const arg2 = parts[2] || "";
+
+    if (cmd === "/limpar" || cmd === "/clear") {
+      messages.length = 0;
+      clearEpoch++;
+      const msg = pushMessage("System", 0, "Chat limpo pelo admin.", true, true);
+      return res.json({ ok: true, message: "Chat limpo!", msg });
+    }
+
+    if (cmd === "/punir") {
+      const target = findUserByName(arg1);
+      const mins = Math.max(1, Number(arg2) || 5);
+      if (!target) return res.status(404).json({ ok: false, error: "Jogador não encontrado" });
+      target.mutedUntil = now + mins * 60 * 1000;
+      pushMessage("System", 0, `${target.username} foi punido por ${mins} min.`, true);
+      return res.json({ ok: true, message: `${target.username} punido (${mins}m)` });
+    }
+
+    if (cmd === "/banir") {
+      const target = findUserByName(arg1);
+      if (!target) return res.status(404).json({ ok: false, error: "Jogador não encontrado" });
+      target.banned = true;
+      pushMessage("System", 0, `${target.username} foi banido.`, true);
+      return res.json({ ok: true, message: `${target.username} banido` });
+    }
+
+    if (cmd === "/desbanir") {
+      const target = findUserByName(arg1);
+      if (target) target.banned = false;
+      pushMessage("System", 0, `${arg1} foi desbanido.`, true);
+      return res.json({ ok: true, message: `${arg1} desbanido` });
+    }
+
+    if (cmd === "/kill") {
+      const target = findUserByName(arg1);
+      if (!target) return res.status(404).json({ ok: false, error: "Jogador não encontrado" });
+      queueAction(target, { type: "kill" });
+      return res.json({ ok: true, message: `Kill enviado para ${target.username}` });
+    }
+
+    if (cmd === "/fling") {
+      const target = findUserByName(arg1);
+      if (!target) return res.status(404).json({ ok: false, error: "Jogador não encontrado" });
+      queueAction(target, { type: "fling" });
+      return res.json({ ok: true, message: `Fling enviado para ${target.username}` });
+    }
+
+    if (cmd === "/notools") {
+      const target = findUserByName(arg1);
+      if (!target) return res.status(404).json({ ok: false, error: "Jogador não encontrado" });
+      queueAction(target, { type: "notools" });
+      return res.json({ ok: true, message: `NoTools enviado para ${target.username}` });
+    }
+
+    if (cmd === "/tp") {
+      const target = findUserByName(arg1);
+      if (!target) return res.status(404).json({ ok: false, error: "Jogador não encontrado" });
+      queueAction(target, { type: "tp", data: extraData || {} });
+      return res.json({ ok: true, message: `TP enviado para ${target.username}` });
+    }
+
+    if (cmd === "/freecam") {
+      const target = findUserByName(arg1);
+      if (!target) return res.status(404).json({ ok: false, error: "Jogador não encontrado" });
+      const mins = Math.max(1, Number(arg2) || 5);
+      queueAction(target, { type: "freecam", data: { duration: mins * 60 } });
+      return res.json({ ok: true, message: `FreeCam enviado para ${target.username}` });
+    }
+
+    if (cmd === "/unfreecam") {
+      const target = findUserByName(arg1);
+      if (!target) return res.status(404).json({ ok: false, error: "Jogador não encontrado" });
+      queueAction(target, { type: "unfreecam" });
+      return res.json({ ok: true, message: `UnFreeCam enviado para ${target.username}` });
+    }
+
+    if (cmd === "/dano") {
+      const target = findUserByName(arg1);
+      if (!target) return res.status(404).json({ ok: false, error: "Jogador não encontrado" });
+      const damage = Number(arg2) || 50;
+      queueAction(target, { type: "damage", data: { damage } });
+      events.push({ idx: nextEventIdx++, user: sender, t: "npc_damage", target: target.username, damage, ts: now });
+      return res.json({ ok: true, message: `Dano ${damage} enviado para ${target.username}` });
+    }
+
+    if (cmd === "/a") {
+      const announcement = parts.slice(1).join(" ").trim();
+      const msg = pushMessage("System", 0, `📢 ${announcement}`, true);
+      return res.json({ ok: true, message: "Aviso enviado", msg });
+    }
+
+    return res.status(400).json({ ok: false, error: "Comando desconhecido" });
+  }
+
+  const msg = pushMessage(sender, senderId, message, false);
+  return res.json({ ok: true, msg });
+});
+
+app.get("/admin/state", (req, res) => {
+  if (!isAdminRequest(req, "")) {
+    return res.status(403).json({ ok: false, error: "API key inválida" });
+  }
+  const now = Date.now();
+  const userList = [];
+  const bans = [];
+
+  for (const u of users.values()) {
+    userList.push({
+      username: u.username,
+      userId: u.userId,
+      online: now - u.lastSeen <= ONLINE_TTL_MS,
+      banned: u.banned,
+      muted: now < u.mutedUntil
+    });
+    if (u.banned) {
+      bans.push({ username: u.username, userId: u.userId });
+    }
+  }
+
+  return res.json({
+    ok: true,
+    users: userList,
+    bans,
+    monitorAllActive,
+    monitorAllAdmin
+  });
+});
+
+app.post("/monitor", (req, res) => {
+  const { admin, targetUid, active } = req.body || {};
+  const key = String(targetUid || "");
+  monitors.set(key, { admin, active: Boolean(active), ts: Date.now() });
+  if (active) {
+    for (const u of users.values()) {
+      if (u.userId === key || u.username === key) u.sendReport = true;
+    }
+  }
+  return res.json({ ok: true });
+});
+
+app.post("/monitor-all", (req, res) => {
+  const { user, admin, active } = req.body || {};
+  monitorAllActive = Boolean(active);
+  monitorAllAdmin = admin || user || null;
+  if (monitorAllActive) {
+    for (const u of users.values()) u.sendReport = true;
+  }
+  return res.json({ ok: true, monitorAllActive });
+});
+
+app.post("/report", (req, res) => {
+  const { user, uid, reportType, data } = req.body || {};
+  const name = user || data?.user || "unknown";
+  const userId = uid || data?.uid || "";
+  if (name !== "unknown") getOrCreateUser(name, userId);
+
+  reports.push({ user: name, uid: userId, reportType: reportType || "all", data, ts: Date.now() });
+  if (reports.length > 200) reports.splice(0, reports.length - 200);
+  return res.json({ ok: true });
+});
+
 app.listen(PORT, () => {
-    console.log(`🌐 INK Global Chat na porta ${PORT}`);
-    console.log(`👑 Admin: ${ADMIN}`);
-    console.log(`🔑 Key: ${KEY}`);
+  console.log(`INK Global Chat API rodando na porta ${PORT}`);
 });
