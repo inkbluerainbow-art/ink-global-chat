@@ -26,9 +26,14 @@ const visualEvents = [];
 const users = new Map();
 let monitorAllActive = false;
 
-function isAdminRequest(req, sender) {
+function isAdminRequest(req) {
   const key = req.headers["x-admin-api-key"];
-  return (key && key === ADMIN_API_KEY) || sender === ADMIN_USERNAME;
+
+  return (
+    typeof key === "string" &&
+    key.length > 0 &&
+    key === ADMIN_API_KEY
+  );
 }
 
 function getOrCreateUser(username, userId) {
