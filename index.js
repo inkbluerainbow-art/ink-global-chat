@@ -8,17 +8,16 @@ const KEY = 'inktale';
 
 let msgIdx = 0, evtIdx = 0, clearEp = 0;
 const MSGS = [], EVTS = [], USERS = new Map(), PENDING = new Map();
-const MONITOR = new Map();   // viewerUid -> Set(targetUid)
-const VIEWERS = new Set();   // uids with global view
-const REPORTERS = new Set(); // uids that must send reports
-const REPORTS = [];          // recent client state reports
+const MONITOR = new Map();
+const VIEWERS = new Set();
+const REPORTERS = new Set();
+const REPORTS = [];
 const startTime = Date.now();
 
 const MAX_MSGS = 250, MAX_REPORTS = 200;
 const ONLINE_TTL = 20000, PENDING_TTL = 30000, REPORT_TTL = 15000;
 
 function isAdmin(u) { return u === ADMIN; }
-function isAdminReq(r) { return r.headers['x-admin-api-key'] === KEY; }
 
 function trackUser(user, uid) {
     USERS.set(uid || user, {username: user, userId: uid, lastSeen: Date.now()});
@@ -70,8 +69,13 @@ function shouldReport(uid) {
 
 // ============ ROUTES ============
 
-app.get('/', (req, res) => res.json({ok: true, name: 'INK Global Chat', online: onlineCount()}));
-app.get('/health', (req, res) => res.json({ok: true, online: onlineCount()}));
+app.get('/', (req, res) => {
+    res.json({ok: true, name: 'INK Global Chat', online: onlineCount(), uptime: Date.now() - startTime});
+});
+
+app.get('/health', (req, res) => {
+    res.json({ok: true, online: onlineCount(), messages: MSGS.length, uptime: Date.now() - startTime});
+});
 
 // GET messages + events + monitorData
 app.get('/get', (req, res) => {
@@ -87,12 +91,10 @@ app.get('/get', (req, res) => {
     let monitorData = null;
     cleanupReports();
 
-    // Global viewer: sees ALL reports
     if (VIEWERS.has(uid)) {
         monitorData = REPORTS.slice(-30);
     }
 
-    // Individual monitoring: sees specific targets
     const monitors = MONITOR.get(uid);
     if (monitors && monitors.size > 0) {
         const filtered = REPORTS.filter(r => monitors.has(r.uid));
@@ -106,9 +108,12 @@ app.get('/get', (req, res) => {
     }
 
     res.json({
-        ok: true, messages: msgs, events: evts,
-        monitorData: monitorData && monitorData.length > 0 ? monitorData.slice(-30) : null,
-        onlineCount: onlineCount(), clearEpoch: clearEp
+        ok: true,
+        messages: msgs,
+        events: evts,
+        monitorData: (monitorData && monitorData.length > 0) ? monitorData.slice(-30) : null,
+        onlineCount: onlineCount(),
+        clearEpoch: clearEp
     });
 });
 
@@ -117,9 +122,12 @@ app.post('/send', (req, res) => {
     const {sender, senderId, message, isCommand} = req.body;
     if (!sender || !message) return res.status(400).json({ok: false, error: 'Missing fields'});
     trackUser(sender, senderId);
+
     const text = String(message).slice(0, 500);
 
-    if (isCommand && text.startsWith('/')) return handleCmd(sender, senderId, text, req, res);
+    if (isCommand && text.startsWith('/')) {
+        return handleCmd(sender, senderId, text, req, res);
+    }
 
     const msg = addMsg(sender, senderId, text, false);
     res.json({ok: true, msg});
@@ -136,11 +144,13 @@ function handleCmd(sender, senderId, text, req, res) {
     if (['/punir','/punicao','/punish'].includes(cmd)) {
         if (!admin) return res.json({ok: false, error: 'Sem permissão'});
         if (!target) return res.json({ok: false, error: 'Especifique jogador'});
+        if (!tUid) return res.json({ok: false, error: 'Jogador não encontrado'});
         addPending(tUid, 'punish');
         return res.json({ok: true, msg: addMsg(sender, senderId, `⚠ ${target} punido`, true), message: `Punição: ${target}`});
     }
     if (['/despunir','/unpunish'].includes(cmd)) {
         if (!admin) return res.json({ok: false, error: 'Sem permissão'});
+        if (!tUid) return res.json({ok: false, error: 'Jogador não encontrado'});
         addPending(tUid, 'unpunish');
         return res.json({ok: true, msg: addMsg(sender, senderId, `✅ Punição removida: ${target}`, true), message: `Despunido: ${target}`});
     }
@@ -153,6 +163,7 @@ function handleCmd(sender, senderId, text, req, res) {
     }
     if (cmd === '/desbanir') {
         if (!admin) return res.json({ok: false, error: 'Sem permissão'});
+        if (!tUid) return res.json({ok: false, error: 'Jogador não encontrado'});
         addPending(tUid, 'unban');
         return res.json({ok: true, msg: addMsg(sender, senderId, `✅ ${target} desbanido`, true), message: `Desbanido: ${target}`});
     }
@@ -213,6 +224,7 @@ function handleCmd(sender, senderId, text, req, res) {
         return res.json({ok: true, msg: addMsg(sender, senderId, `💥 ${dmg} dano: ${target}`, true), message: `Dano: ${dmg} em ${target}`});
     }
 
+    // ===== MENSAGEM ADMIN =====
     if (cmd === '/a') {
         if (!admin) return res.json({ok: false, error: 'Sem permissão'});
         return res.json({ok: true, msg: addMsg(sender, senderId, `[ADMIN] ${parts.slice(1).join(' ')}`, true)});
@@ -239,7 +251,7 @@ app.post('/ping', (req, res) => {
     });
 });
 
-// MONITOR individual (admin only - Ver Tudo)
+// MONITOR individual (Ver Tudo)
 app.post('/monitor', (req, res) => {
     const {admin, adminUid, targetUid, active} = req.body;
     if (!isAdmin(admin)) return res.status(403).json({ok: false, error: 'Sem permissão'});
@@ -260,20 +272,16 @@ app.post('/monitor', (req, res) => {
     res.json({ok: true});
 });
 
-// MONITOR ALL (any user - Ver Todos toggle)
+// MONITOR ALL (Ver Todos toggle)
 app.post('/monitor-all', (req, res) => {
     const {adminUid, active} = req.body;
 
     if (active) {
         VIEWERS.add(adminUid);
-        // All online users must report
         for (const [uid] of USERS) REPORTERS.add(uid);
     } else {
         VIEWERS.delete(adminUid);
-        // If no one is viewing, stop all reporters
-        if (VIEWERS.size === 0 && MONITOR.size === 0) {
-            REPORTERS.clear();
-        }
+        if (VIEWERS.size === 0 && MONITOR.size === 0) REPORTERS.clear();
     }
 
     res.json({ok: true, active: !!active});
@@ -298,7 +306,8 @@ app.post('/report', (req, res) => {
 
 // ADMIN STATE
 app.get('/admin/state', (req, res) => {
-    if (!isAdminReq(req)) return res.status(403).json({ok: false, error: 'Sem permissão'});
+    const apiKey = req.headers['x-admin-api-key'];
+    if (apiKey !== KEY) return res.status(403).json({ok: false, error: 'Sem permissão'});
 
     const users = [];
     for (const [uid, u] of USERS) {
@@ -310,7 +319,8 @@ app.get('/admin/state', (req, res) => {
     }
 
     res.json({
-        ok: true, users,
+        ok: true,
+        users: users,
         messages: MSGS.slice(-50),
         events: EVTS.slice(-50),
         online: onlineCount(),
@@ -321,10 +331,16 @@ app.get('/admin/state', (req, res) => {
     });
 });
 
+// 404
+app.use((req, res) => {
+    res.status(404).json({ok: false, error: 'Not found'});
+});
+
 // START
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
     console.log(`🌐 INK Global Chat na porta ${PORT}`);
     console.log(`👑 Admin: ${ADMIN}`);
     console.log(`🔑 Key: ${KEY}`);
+    console.log(`✅ Express rodando!`);
 });
