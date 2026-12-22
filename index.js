@@ -1,10 +1,10 @@
 // INK GLOBAL CHAT - Server (Render)
-// Node.js nativo: sem Express, sem CORS e sem dependências externas.
-// Mantém TP por CFrame, comandos administrativos, dano e sincronização visual.
+// Express + CORS; mantém comandos administrativos, TP por CFrame, dano e sincronização visual.
 
 'use strict';
 
-const http = require('http');
+const express = require('express');
+const cors = require('cors');
 const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -20,6 +20,16 @@ const MAX_DAMAGE_EVENTS = 200;
 const MAX_VISUAL_EVENTS = 150;
 const MAX_REPORTS = 200;
 const REPORT_TTL = 15000;
+
+// Middleware Express: CORS para os clientes Roblox e leitura de JSON até 1 MB.
+const app = express();
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'x-admin-api-key'],
+  optionsSuccessStatus: 204
+}));
+app.use(express.json({ limit: MAX_BODY }));
 
 const startTime = Date.now();
 let clearEpoch = 1;
@@ -57,54 +67,17 @@ function isAdminRequest(req, sender) {
 }
 
 function sendJSON(res, statusCode, data) {
-  if (res.writableEnded) return;
-  const body = JSON.stringify(data);
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, x-admin-api-key',
-    'Cache-Control': 'no-store'
-  });
-  res.end(body);
-}
-
-function parseBody(req) {
-  return new Promise((resolve) => {
-    let body = '';
-    let tooLarge = false;
-
-    req.on('data', (chunk) => {
-      if (tooLarge) return;
-      body += chunk.toString('utf8');
-      if (Buffer.byteLength(body, 'utf8') > MAX_BODY) {
-        tooLarge = true;
-        body = '';
-      }
-    });
-
-    req.on('end', () => {
-      if (tooLarge) return resolve({ __invalid: 'Corpo da requisição muito grande.' });
-      try {
-        const parsed = JSON.parse(body || '{}');
-        resolve(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
-      } catch (_error) {
-        resolve({ __invalid: 'JSON inválido.' });
-      }
-    });
-
-    req.on('error', () => resolve({ __invalid: 'Falha ao ler requisição.' }));
-  });
+  if (res.writableEnded || res.headersSent) return;
+  res.set('Cache-Control', 'no-store');
+  return res.status(statusCode).json(data);
 }
 
 function readPostBody(req, res) {
-  return parseBody(req).then((body) => {
-    if (body && body.__invalid) {
-      sendJSON(res, 400, { ok: false, error: body.__invalid });
-      return null;
-    }
-    return body;
-  });
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return Promise.resolve({});
+  }
+  return Promise.resolve(body);
 }
 
 function userKey(name) {
@@ -334,19 +307,11 @@ function handleCommand(req, res, sender, senderId, body) {
   return sendJSON(res, 400, { ok: false, error: 'Comando desconhecido' });
 }
 
-const server = http.createServer(async (req, res) => {
+app.use(async (req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const path = url.pathname;
   const method = req.method || 'GET';
 
-  if (method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, x-admin-api-key'
-    });
-    return res.end();
-  }
 
   try {
     // HEALTH
@@ -616,9 +581,26 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
+// Erros do parser JSON do Express (JSON inválido ou corpo acima do limite).
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+
+  const tooLarge = error && (error.type === 'entity.too.large' || error.status === 413);
+  const invalidJson = error instanceof SyntaxError && error.status === 400;
+  const status = tooLarge ? 413 : (invalidJson ? 400 : 500);
+  const message = tooLarge
+    ? 'Corpo da requisição muito grande.'
+    : (invalidJson ? 'JSON inválido.' : 'Erro interno do servidor.');
+
+  if (status === 500) {
+    console.error('[INK SERVER] Erro:', error && error.stack ? error.stack : error);
+  }
+  return sendJSON(res, status, { ok: false, error: message });
+});
+
+app.listen(PORT, () => {
   console.log(`🌐 INK Global Chat na porta ${PORT}`);
   console.log(`👑 Admin: ${ADMIN}`);
   console.log('🔑 Chave administrativa carregada.');
-  console.log('✅ Node.js nativo - sem dependências externas.');
+  console.log('✅ Express + CORS carregados - pronto para Render!');
 });
