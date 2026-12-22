@@ -1,14 +1,14 @@
 {
   "name": "ink-global-chat",
-  "version": "1.0.1",
-  "description": "INK Global Chat Server",
+  "version": "1.0.4",
+  "description": "INK Global Chat Server - Express + CORS",
   "main": "Index.js",
   "private": true,
   "scripts": {
     "start": "node Index.js"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=18"
   },
   "dependencies": {
     "cors": "^2.8.5",
