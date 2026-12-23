@@ -1,8 +1,8 @@
 // INK GLOBAL CHAT - Server (Render)
-// Express + CORS; mantém comandos administrativos, TP por CFrame, dano e sincronização visual.
-
+// Express + CORS; comandos administrativos, TP por CFrame, dano, sincronização visual,
+// e extras: TouchFling, Skybox, Decal Spam, Music, ESP Players, ESP NPC,
+// Fly, Spawnpoint e Gravity — cada um aplicado a um amigo.
 'use strict';
-
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
@@ -15,13 +15,12 @@ const ONLINE_TTL = 25000;
 const PENDING_TTL = 30000;
 const MAX_BODY = 1024 * 1024;
 const MAX_MESSAGES = 250;
-const MAX_PENDING = 30;
+const MAX_PENDING = 50;
 const MAX_DAMAGE_EVENTS = 200;
 const MAX_VISUAL_EVENTS = 150;
 const MAX_REPORTS = 200;
 const REPORT_TTL = 15000;
 
-// Middleware Express: CORS para os clientes Roblox e leitura de JSON até 1 MB.
 const app = express();
 app.use(cors({
   origin: '*',
@@ -36,7 +35,6 @@ let clearEpoch = 1;
 let msgIdx = 0;
 let dmgIdx = 0;
 let visualIdx = 0;
-
 let damageToggleActive = false;
 let friendsDamageEnabled = false;
 let visualSyncActive = false;
@@ -44,12 +42,14 @@ let visualSyncActive = false;
 const MSGS = [];
 const DAMAGE_EVENTS = [];
 const VISUAL_EVENTS = [];
-const USERS = new Map();              // username em minúsculas -> dados do jogador
-const PENDING = new Map();            // username em minúsculas -> ações privadas
-const MONITOR = new Map();            // uid do administrador -> Set de uids monitorados
-const VIEWERS = new Set();            // uids com Ver Todos ativo
-const REPORTERS = new Set();          // uids autorizados a enviar relatórios
+const USERS = new Map();
+const PENDING = new Map();
+const MONITOR = new Map();
+const VIEWERS = new Set();
+const REPORTERS = new Set();
 const REPORTS = [];
+
+// ────────────────────── helpers ──────────────────────
 
 function isAdmin(name) {
   return String(name || '').trim().toLowerCase() === ADMIN;
@@ -72,12 +72,9 @@ function sendJSON(res, statusCode, data) {
   return res.status(statusCode).json(data);
 }
 
-function readPostBody(req, res) {
+function readPostBody(req) {
   const body = req.body;
-  if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return Promise.resolve({});
-  }
-  return Promise.resolve(body);
+  return (body && typeof body === 'object' && !Array.isArray(body)) ? body : {};
 }
 
 function userKey(name) {
@@ -87,29 +84,20 @@ function userKey(name) {
 function trackUser(username, userId) {
   const name = String(username || '').trim();
   if (!name) return null;
-
   const key = userKey(name);
   let user = USERS.get(key);
   if (!user) {
-    user = {
-      username: name,
-      userId: String(userId || ''),
-      lastSeen: Date.now(),
-      banned: false
-    };
+    user = { username: name, userId: String(userId || ''), lastSeen: Date.now(), banned: false };
     USERS.set(key, user);
   } else {
     user.username = name;
-    if (userId !== undefined && userId !== null && String(userId) !== '') {
-      user.userId = String(userId);
-    }
+    if (userId !== undefined && userId !== null && String(userId) !== '') user.userId = String(userId);
     user.lastSeen = Date.now();
   }
   return user;
 }
 
 function findUserByName(name) {
-  if (!name) return null;
   return USERS.get(userKey(name)) || null;
 }
 
@@ -118,24 +106,16 @@ function isOnline(user) {
 }
 
 function onlineCount() {
-  let count = 0;
-  for (const user of USERS.values()) if (isOnline(user)) count++;
-  return count;
-}
-
-function findUid(name) {
-  const user = findUserByName(name);
-  return user ? (user.userId || userKey(user.username)) : null;
+  let c = 0;
+  for (const u of USERS.values()) if (isOnline(u)) c++;
+  return c;
 }
 
 function queueAction(user, type, data) {
   if (!user) return false;
   const key = userKey(user.username);
   let list = PENDING.get(key);
-  if (!list) {
-    list = [];
-    PENDING.set(key, list);
-  }
+  if (!list) { list = []; PENDING.set(key, list); }
   if (list.length >= MAX_PENDING) list.shift();
   list.push({ type, data: data || null, ts: Date.now() });
   return true;
@@ -146,19 +126,15 @@ function getPending(user) {
   const key = userKey(user.username);
   const list = PENDING.get(key) || [];
   const now = Date.now();
-  const valid = list.filter((action) => now - action.ts < PENDING_TTL);
-
-  // As ações são entregues uma única vez; sem isso, o /ping repetia
-  // Kill, Fling, TP e FreeCam a cada ciclo de consulta.
+  const valid = list.filter((a) => now - a.ts < PENDING_TTL);
   PENDING.delete(key);
   return valid;
 }
 
 function normalizeCFrame(value) {
   if (!Array.isArray(value) || value.length < 12) return null;
-  const components = value.slice(0, 12).map(Number);
-  if (!components.every(Number.isFinite)) return null;
-  return components;
+  const c = value.slice(0, 12).map(Number);
+  return c.every(Number.isFinite) ? c : null;
 }
 
 function addMessage(sender, senderId, message, isSystem, clear) {
@@ -178,39 +154,26 @@ function addMessage(sender, senderId, message, isSystem, clear) {
 
 function cleanupReports() {
   const now = Date.now();
-  while (REPORTS.length && (now - REPORTS[0].ts > REPORT_TTL || REPORTS.length > MAX_REPORTS)) {
-    REPORTS.shift();
-  }
+  while (REPORTS.length && (now - REPORTS[0].ts > REPORT_TTL || REPORTS.length > MAX_REPORTS)) REPORTS.shift();
 }
 
-function shouldReport(uid) {
-  return REPORTERS.has(String(uid || ''));
-}
+function shouldReport(uid) { return REPORTERS.has(String(uid || '')); }
 
 function addTargetAction(sender, targetName, type, data, res, displayText) {
-  if (!targetName) {
-    sendJSON(res, 400, { ok: false, error: `Especifique o jogador: /${type} Nome` });
-    return;
-  }
+  if (!targetName) return sendJSON(res, 400, { ok: false, error: `Especifique o jogador: /${type} Nome` });
   const target = findUserByName(targetName);
-  if (!target || !isOnline(target)) {
-    sendJSON(res, 404, { ok: false, error: 'Jogador não encontrado ou offline' });
-    return;
-  }
-  if (userKey(target.username) === userKey(sender)) {
-    sendJSON(res, 400, { ok: false, error: 'Este comando não pode ser enviado para você mesmo.' });
-    return;
-  }
+  if (!target || !isOnline(target)) return sendJSON(res, 404, { ok: false, error: 'Jogador não encontrado ou offline' });
+  if (userKey(target.username) === userKey(sender)) return sendJSON(res, 400, { ok: false, error: 'Este comando não pode ser enviado para você mesmo.' });
   queueAction(target, type, data);
   const message = displayText || `${type}: ${target.username}`;
   addMessage('System', '0', message, true, false);
-  sendJSON(res, 200, { ok: true, message });
+  return sendJSON(res, 200, { ok: true, message });
 }
 
+// ────────────────────── COMANDOS ──────────────────────
+
 function handleCommand(req, res, sender, senderId, body) {
-  if (!isAdminRequest(req, sender)) {
-    return sendJSON(res, 403, { ok: false, error: 'Sem permissão de admin' });
-  }
+  if (!isAdminRequest(req, sender)) return sendJSON(res, 403, { ok: false, error: 'Sem permissão de admin' });
 
   const text = String(body.message || '').trim().slice(0, 500);
   const parts = text.split(/\s+/);
@@ -218,21 +181,51 @@ function handleCommand(req, res, sender, senderId, body) {
   const targetName = parts[1] || '';
   const target = findUserByName(targetName);
 
+  // ── HELP ──
+  if (command === '/help') {
+    return sendJSON(res, 200, {
+      ok: true,
+      help: [
+        '— MODERAÇÃO —',
+        '/punir Nome | /despunir Nome',
+        '/banir Nome | /desbanir Nome',
+        '/limpar',
+        '/a mensagem',
+        '',
+        '— AÇÕES —',
+        '/kill Nome | /fling Nome | /notools Nome',
+        '/tp Nome | /dano Nome [valor]',
+        '/freecam Nome [min] | /unfreecam Nome',
+        '',
+        '— EXTRAS PARA AMIGO —',
+        '/touchfling Nome | /untouchfling Nome',
+        '/skybox Nome [ID] | /unskybox Nome',
+        '/decalspam Nome [ID] | /undecalspam Nome',
+        '/music Nome [ID] | /playsong Nome ID | /stopmusic Nome',
+        '/espplayers Nome | /unespplayers Nome',
+        '/espnpc Nome | /unespnpc Nome',
+        '/fly Nome [speed] | /setflyspeed Nome speed | /stopfly Nome',
+        '/spawnpoint Nome | /despawn Nome',
+        '/gravity Nome valor | /ungravity Nome',
+      ].join('\n')
+    });
+  }
+
+  // ════════════════ MODERAÇÃO ════════════════
+
   if (['/punir', '/punicao', '/punish'].includes(command)) {
     if (!target || !isOnline(target)) return sendJSON(res, 404, { ok: false, error: 'Jogador não encontrado ou offline' });
     if (userKey(target.username) === userKey(sender)) return sendJSON(res, 400, { ok: false, error: 'Não é possível aplicar em você mesmo.' });
     queueAction(target, 'punish');
-    const message = `Punição enviada: ${target.username}`;
     addMessage('System', '0', `⚠ ${target.username} recebeu uma punição`, true, false);
-    return sendJSON(res, 200, { ok: true, message });
+    return sendJSON(res, 200, { ok: true, message: `Punição enviada: ${target.username}` });
   }
 
   if (['/despunir', '/unpunish'].includes(command)) {
     if (!target) return sendJSON(res, 404, { ok: false, error: 'Jogador não encontrado' });
     queueAction(target, 'unpunish');
-    const message = `Punição removida: ${target.username}`;
     addMessage('System', '0', `✅ Punição removida: ${target.username}`, true, false);
-    return sendJSON(res, 200, { ok: true, message });
+    return sendJSON(res, 200, { ok: true, message: `Punição removida: ${target.username}` });
   }
 
   if (command === '/banir') {
@@ -240,18 +233,16 @@ function handleCommand(req, res, sender, senderId, body) {
     if (isAdmin(target.username)) return sendJSON(res, 400, { ok: false, error: 'Não é possível banir o administrador.' });
     target.banned = true;
     PENDING.delete(userKey(target.username));
-    const message = `Banido do INK Global Chat: ${target.username}`;
     addMessage('System', '0', `🚫 ${target.username} banido`, true, false);
-    return sendJSON(res, 200, { ok: true, message });
+    return sendJSON(res, 200, { ok: true, message: `Banido: ${target.username}` });
   }
 
   if (command === '/desbanir') {
     if (!target) return sendJSON(res, 404, { ok: false, error: 'Jogador não encontrado' });
     target.banned = false;
     PENDING.delete(userKey(target.username));
-    const message = `Acesso ao INK Global Chat restaurado: ${target.username}`;
     addMessage('System', '0', `✅ ${target.username} desbanido`, true, false);
-    return sendJSON(res, 200, { ok: true, message });
+    return sendJSON(res, 200, { ok: true, message: `Desbanido: ${target.username}` });
   }
 
   if (command === '/limpar' || command === '/clear') {
@@ -261,35 +252,21 @@ function handleCommand(req, res, sender, senderId, body) {
     return sendJSON(res, 200, { ok: true, msg, message: 'Chat limpo!' });
   }
 
+  // ════════════════ AÇÕES BÁSICAS ════════════════
+
   if (command === '/kill') return addTargetAction(sender, targetName, 'kill', null, res, `Kill enviado: ${targetName}`);
   if (command === '/fling') return addTargetAction(sender, targetName, 'fling', null, res, `Fling enviado: ${targetName}`);
   if (command === '/notools') return addTargetAction(sender, targetName, 'notools', null, res, `NoTools enviado: ${targetName}`);
 
-  // TP preservado: recebe os 12 componentes enviados em body.data.cframe.
-  // O CFrame representa a posição do ADMIN; a ação vai para o jogador escolhido.
   if (command === '/tp') {
     if (!targetName) return sendJSON(res, 400, { ok: false, error: 'Informe o jogador: /tp Nome' });
     if (!target || !isOnline(target)) return sendJSON(res, 404, { ok: false, error: 'Jogador não encontrado ou offline' });
     if (userKey(target.username) === userKey(sender)) return sendJSON(res, 400, { ok: false, error: 'Você não pode enviar TP para si mesmo.' });
-
     const cframe = normalizeCFrame(body.data && body.data.cframe);
-    if (!cframe) {
-      return sendJSON(res, 400, { ok: false, error: 'CFrame inválido: são necessários 12 números.' });
-    }
-
+    if (!cframe) return sendJSON(res, 400, { ok: false, error: 'CFrame inválido: são necessários 12 números.' });
     queueAction(target, 'tp', { cframe });
-    const message = `TP enviado: ${target.username} vai para perto de você.`;
     addMessage('System', '0', `📍 ${target.username} recebeu o TP`, true, false);
-    return sendJSON(res, 200, { ok: true, message });
-  }
-
-  if (command === '/freecam') {
-    const minutes = Math.max(1, Math.min(60, parseInt(parts[2], 10) || 5));
-    return addTargetAction(sender, targetName, 'freecam', { duration: minutes * 60 }, res, `FreeCam: ${targetName} (${minutes} min)`);
-  }
-
-  if (command === '/unfreecam') {
-    return addTargetAction(sender, targetName, 'unfreecam', null, res, `FreeCam desativada: ${targetName}`);
+    return sendJSON(res, 200, { ok: true, message: `TP enviado: ${target.username}` });
   }
 
   if (command === '/dano') {
@@ -304,46 +281,159 @@ function handleCommand(req, res, sender, senderId, body) {
     return sendJSON(res, 200, { ok: true, msg, message: 'Aviso enviado.' });
   }
 
-  return sendJSON(res, 400, { ok: false, error: 'Comando desconhecido' });
+  // ════════════════ FREECAM ════════════════
+
+  if (command === '/freecam') {
+    const minutes = Math.max(1, Math.min(60, parseInt(parts[2], 10) || 5));
+    return addTargetAction(sender, targetName, 'freecam', { duration: minutes * 60 }, res, `FreeCam: ${targetName} (${minutes} min)`);
+  }
+
+  if (command === '/unfreecam' || command === '/stopfreecam') {
+    return addTargetAction(sender, targetName, 'unfreecam', null, res, `FreeCam desativada: ${targetName}`);
+  }
+
+  // ════════════════ TOUCHFLING ════════════════
+
+  if (command === '/touchfling') {
+    return addTargetAction(sender, targetName, 'touchfling', null, res, `TouchFling ativado em ${targetName}`);
+  }
+
+  if (command === '/untouchfling' || command === '/stoptouchfling') {
+    return addTargetAction(sender, targetName, 'untouchfling', null, res, `TouchFling desativado em ${targetName}`);
+  }
+
+  // ════════════════ SET SKYBOX ════════════════
+
+  if (command === '/skybox') {
+    const skyboxId = parts[2] || '158118263';
+    return addTargetAction(sender, targetName, 'skybox', { skyboxId: String(skyboxId) }, res, `Skybox ${skyboxId} aplicada em ${targetName}`);
+  }
+
+  if (command === '/unskybox') {
+    return addTargetAction(sender, targetName, 'unskybox', null, res, `Skybox removida de ${targetName}`);
+  }
+
+  // ════════════════ DECAL SPAM ════════════════
+
+  if (command === '/decalspam') {
+    const decalId = parts[2] || '158118263';
+    return addTargetAction(sender, targetName, 'decalspam', { decalId: String(decalId) }, res, `Decal Spam ${decalId} ativado em ${targetName}`);
+  }
+
+  if (command === '/undecalspam') {
+    return addTargetAction(sender, targetName, 'undecalspam', null, res, `Decal Spam desativado em ${targetName}`);
+  }
+
+  // ════════════════ MUSIC ════════════════
+
+  if (command === '/music') {
+    const soundId = parts[2] || '';
+    return addTargetAction(sender, targetName, 'music', { soundId: String(soundId) },
+      res, `Music ${soundId ? '(' + soundId + ') ' : ''}ativado em ${targetName}`);
+  }
+
+  if (command === '/playsong') {
+    const soundId = parts[2] || '';
+    if (!soundId) return sendJSON(res, 400, { ok: false, error: 'Informe o ID: /playsong Nome SoundID' });
+    return addTargetAction(sender, targetName, 'playsong', { soundId: String(soundId) },
+      res, `▶ Música ${soundId} tocando em ${targetName}`);
+  }
+
+  if (command === '/stopmusic') {
+    return addTargetAction(sender, targetName, 'stopmusic', null, res, `Music desativado em ${targetName}`);
+  }
+
+  // ════════════════ ESP PLAYERS ════════════════
+
+  if (command === '/espplayers') {
+    return addTargetAction(sender, targetName, 'espplayers', null, res, `ESP Players ativado em ${targetName}`);
+  }
+
+  if (command === '/unespplayers') {
+    return addTargetAction(sender, targetName, 'unespplayers', null, res, `ESP Players desativado em ${targetName}`);
+  }
+
+  // ════════════════ ESP NPC ════════════════
+
+  if (command === '/espnpc') {
+    return addTargetAction(sender, targetName, 'espnpc', null, res, `ESP NPC ativado em ${targetName}`);
+  }
+
+  if (command === '/unespnpc') {
+    return addTargetAction(sender, targetName, 'unespnpc', null, res, `ESP NPC desativado em ${targetName}`);
+  }
+
+  // ════════════════ FLY ════════════════
+
+  if (command === '/fly') {
+    const speed = Math.max(1, Math.min(200, parseInt(parts[2], 10) || 50));
+    return addTargetAction(sender, targetName, 'fly', { speed }, res, `Fly (speed ${speed}) ativado em ${targetName}`);
+  }
+
+  if (command === '/setflyspeed') {
+    const speed = Math.max(1, Math.min(200, parseInt(parts[2], 10) || 50));
+    return addTargetAction(sender, targetName, 'setflyspeed', { speed }, res, `Fly speed ${speed} em ${targetName}`);
+  }
+
+  if (command === '/stopfly') {
+    return addTargetAction(sender, targetName, 'stopfly', null, res, `Fly desativado em ${targetName}`);
+  }
+
+  // ════════════════ SPAWNPOINT ════════════════
+
+  if (command === '/spawnpoint') {
+    return addTargetAction(sender, targetName, 'spawnpoint', null, res, `Spawnpoint criado para ${targetName}`);
+  }
+
+  if (command === '/despawn' || command === '/removespawn') {
+    return addTargetAction(sender, targetName, 'despawn', null, res, `Spawnpoint removido de ${targetName}`);
+  }
+
+  // ════════════════ GRAVITY ════════════════
+
+  if (command === '/gravity') {
+    const value = parseInt(parts[2], 10);
+    if (isNaN(value) || value < 0 || value > 500) return sendJSON(res, 400, { ok: false, error: 'Valor inválido: /gravity Nome 50 (0-500)' });
+    return addTargetAction(sender, targetName, 'gravity', { value }, res, `Gravity ${value} aplicada em ${targetName}`);
+  }
+
+  if (command === '/ungravity') {
+    return addTargetAction(sender, targetName, 'ungravity', null, res, `Gravity restaurada em ${targetName}`);
+  }
+
+  return sendJSON(res, 400, { ok: false, error: 'Comando desconhecido. Use /help para ver os comandos.' });
 }
+
+// ────────────────────── ROTAS ──────────────────────
 
 app.use(async (req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const path = url.pathname;
   const method = req.method || 'GET';
 
-
   try {
     // HEALTH
     if ((path === '/' || path === '/health') && method === 'GET') {
-      return sendJSON(res, 200, {
-        ok: true,
-        name: 'INK Global Chat',
-        online: onlineCount(),
-        uptime: Date.now() - startTime
-      });
+      return sendJSON(res, 200, { ok: true, name: 'INK Global Chat', online: onlineCount(), uptime: Date.now() - startTime });
     }
 
-    // GET: mensagens, eventos, contagem e relatórios autorizados.
+    // GET
     if (path === '/get' && method === 'GET') {
       const queryUser = url.searchParams.get('user') || '';
       const queryUid = url.searchParams.get('uid') || '';
       if (queryUser) trackUser(queryUser, queryUid);
-
       cleanupReports();
       let monitorData = null;
       if (VIEWERS.has(queryUid)) monitorData = REPORTS.slice(-30);
-
       const monitored = MONITOR.get(queryUid);
       if (monitored && monitored.size) {
-        const filtered = REPORTS.filter((report) => monitored.has(String(report.uid || '')));
+        const filtered = REPORTS.filter((r) => monitored.has(String(r.uid || '')));
         const merged = monitorData ? monitorData.slice() : [];
-        for (const report of filtered) {
-          if (!merged.some((item) => item.ts === report.ts && item.uid === report.uid)) merged.push(report);
+        for (const r of filtered) {
+          if (!merged.some((m) => m.ts === r.ts && m.uid === r.uid)) merged.push(r);
         }
         monitorData = merged.slice(-30);
       }
-
       const online = onlineCount();
       return sendJSON(res, 200, {
         ok: true,
@@ -362,135 +452,100 @@ app.use(async (req, res) => {
       });
     }
 
-    // SEND: mensagens públicas ou comandos do administrador.
+    // SEND
     if (path === '/send' && method === 'POST') {
-      const body = await readPostBody(req, res);
-      if (!body) return;
-
+      const body = readPostBody(req);
       const sender = String(body.sender || '').trim();
       const senderId = String(body.senderId ?? '');
       const message = String(body.message || '').trim().slice(0, 500);
       if (!sender || !message) return sendJSON(res, 400, { ok: false, error: 'Campos sender e message são obrigatórios.' });
-
       trackUser(sender, senderId);
       if (Boolean(body.isCommand) || message.startsWith('/')) {
         return handleCommand(req, res, sender, senderId, { ...body, message });
       }
-
       const msg = addMessage(sender, senderId, message, false, false);
       return sendJSON(res, 200, { ok: true, msg });
     }
 
-    // PING: presença, status de banimento e ações privadas.
+    // PING
     if (path === '/ping' && method === 'POST') {
-      const body = await readPostBody(req, res);
-      if (!body) return;
-
+      const body = readPostBody(req);
       const username = body.username || body.user;
       const uid = String(body.userId ?? body.uid ?? '');
       if (!username) return sendJSON(res, 400, { ok: false, error: 'username obrigatório' });
-
       const user = trackUser(username, uid);
       if (!user) return sendJSON(res, 400, { ok: false, error: 'username inválido' });
-
       if (user.banned) {
         PENDING.delete(userKey(user.username));
         return sendJSON(res, 200, {
-          ok: true,
-          banned: true,
-          clearEpoch,
-          pendingActions: [],
-          damageToggleActive,
-          friendsDamageEnabled,
-          visualSyncActive,
+          ok: true, banned: true, clearEpoch,
+          pendingActions: [], damageToggleActive, friendsDamageEnabled, visualSyncActive,
           sendReport: shouldReport(uid)
         });
       }
-
       return sendJSON(res, 200, {
-        ok: true,
-        banned: false,
-        clearEpoch,
+        ok: true, banned: false, clearEpoch,
         pendingActions: getPending(user),
-        damageToggleActive,
-        friendsDamageEnabled,
-        visualSyncActive,
+        damageToggleActive, friendsDamageEnabled, visualSyncActive,
         sendReport: shouldReport(uid)
       });
     }
 
-    // DAMAGE MODE: ativação administrativa do compartilhamento de dano.
+    // DAMAGE MODE
     if (path === '/damage-mode' && method === 'POST') {
-      const body = await readPostBody(req, res);
-      if (!body) return;
+      const body = readPostBody(req);
       if (!isAdminRequest(req)) return sendJSON(res, 403, { ok: false, error: 'API key inválida' });
-
       damageToggleActive = Boolean(body.active);
-      friendsDamageEnabled = body.friendsDamage !== undefined
-        ? Boolean(body.friendsDamage)
-        : damageToggleActive;
+      friendsDamageEnabled = body.friendsDamage !== undefined ? Boolean(body.friendsDamage) : damageToggleActive;
       return sendJSON(res, 200, { ok: true, damageToggleActive, friendsDamageEnabled });
     }
 
-    // DAMAGE EVENT: aceita evento do admin ou de amigo quando o modo está ativo.
+    // DAMAGE EVENT
     if (path === '/damage-event' && method === 'POST') {
-      const body = await readPostBody(req, res);
-      if (!body) return;
-
+      const body = readPostBody(req);
       const source = String(body.source || '').trim();
       const mode = body.mode === 'friend' ? 'friend' : 'admin';
       const damage = Number(body.damage);
-      if (!source || !Number.isFinite(damage) || damage <= 0) {
-        return sendJSON(res, 400, { ok: false, error: 'Dados de dano inválidos.' });
-      }
-
+      if (!source || !Number.isFinite(damage) || damage <= 0) return sendJSON(res, 400, { ok: false, error: 'Dados inválidos.' });
       if (mode === 'admin') {
-        if (!isAdminRequest(req, source)) return sendJSON(res, 403, { ok: false, error: 'Ação administrativa não autorizada.' });
+        if (!isAdminRequest(req, source)) return sendJSON(res, 403, { ok: false, error: 'Não autorizado.' });
         if (!damageToggleActive) return sendJSON(res, 200, { ok: true, ignored: true });
       } else if (!friendsDamageEnabled) {
         return sendJSON(res, 200, { ok: true, ignored: true });
       }
-
       DAMAGE_EVENTS.push({ idx: ++dmgIdx, source, mode, damage, ts: Date.now() });
       if (DAMAGE_EVENTS.length > MAX_DAMAGE_EVENTS) DAMAGE_EVENTS.splice(0, DAMAGE_EVENTS.length - MAX_DAMAGE_EVENTS);
       return sendJSON(res, 200, { ok: true });
     }
 
-    // VISUAL MODE: ativação administrativa da sincronização visual.
+    // VISUAL MODE
     if (path === '/visual-mode' && method === 'POST') {
-      const body = await readPostBody(req, res);
-      if (!body) return;
+      const body = readPostBody(req);
       if (!isAdminRequest(req)) return sendJSON(res, 403, { ok: false, error: 'API key inválida' });
       visualSyncActive = Boolean(body.active);
       return sendJSON(res, 200, { ok: true, visualSyncActive });
     }
 
-    // VISUAL SYNC: recebe efeitos/animações do cliente administrador.
+    // VISUAL SYNC
     if (path === '/visual-sync' && method === 'POST') {
-      const body = await readPostBody(req, res);
-      if (!body) return;
-
+      const body = readPostBody(req);
       const owner = String(body.user || '').trim();
       const visuals = body.visuals;
-      if (!isAdminRequest(req, owner)) return sendJSON(res, 403, { ok: false, error: 'Ação visual não autorizada.' });
-      if (!visualSyncActive) return sendJSON(res, 200, { ok: true, ignored: true, reason: 'visual sync desativado' });
+      if (!isAdminRequest(req, owner)) return sendJSON(res, 403, { ok: false, error: 'Não autorizado.' });
+      if (!visualSyncActive) return sendJSON(res, 200, { ok: true, ignored: true });
       if (!owner || !visuals || typeof visuals !== 'object') return sendJSON(res, 400, { ok: false, error: 'visuals obrigatório.' });
-
       VISUAL_EVENTS.push({ idx: ++visualIdx, owner, visuals, ts: Date.now() });
       if (VISUAL_EVENTS.length > MAX_VISUAL_EVENTS) VISUAL_EVENTS.splice(0, VISUAL_EVENTS.length - MAX_VISUAL_EVENTS);
       return sendJSON(res, 200, { ok: true });
     }
 
-    // MONITOR INDIVIDUAL.
+    // MONITOR
     if (path === '/monitor' && method === 'POST') {
-      const body = await readPostBody(req, res);
-      if (!body) return;
+      const body = readPostBody(req);
       if (!isAdminRequest(req, ADMIN)) return sendJSON(res, 403, { ok: false, error: 'Sem permissão.' });
-
       const adminUid = String(body.adminUid || '');
       const targetUid = String(body.targetUid || '');
-      if (!adminUid || !targetUid) return sendJSON(res, 400, { ok: false, error: 'adminUid e targetUid são obrigatórios.' });
-
+      if (!adminUid || !targetUid) return sendJSON(res, 400, { ok: false, error: 'adminUid e targetUid obrigatórios.' });
       if (!MONITOR.has(adminUid)) MONITOR.set(adminUid, new Set());
       const set = MONITOR.get(adminUid);
       if (body.active) {
@@ -498,27 +553,21 @@ app.use(async (req, res) => {
         REPORTERS.add(targetUid);
       } else {
         set.delete(targetUid);
-        let stillMonitored = false;
-        for (const monitoredSet of MONITOR.values()) if (monitoredSet.has(targetUid)) stillMonitored = true;
-        if (!stillMonitored && !VIEWERS.has(targetUid)) REPORTERS.delete(targetUid);
+        let still = false;
+        for (const s of MONITOR.values()) if (s.has(targetUid)) still = true;
+        if (!still && !VIEWERS.has(targetUid)) REPORTERS.delete(targetUid);
       }
       return sendJSON(res, 200, { ok: true });
     }
 
-    // MONITOR ALL: recebe os formatos usados pelo Admin Chat e pelo ChatFriend.
+    // MONITOR ALL
     if (path === '/monitor-all' && method === 'POST') {
-      const body = await readPostBody(req, res);
-      if (!body) return;
-
+      const body = readPostBody(req);
       const uid = String(body.adminUid || body.uid || body.userId || '');
       if (!uid) return sendJSON(res, 400, { ok: false, error: 'uid obrigatório.' });
-
       if (body.active) {
         VIEWERS.add(uid);
-        for (const user of USERS.values()) {
-          const userUid = String(user.userId || userKey(user.username));
-          REPORTERS.add(userUid);
-        }
+        for (const u of USERS.values()) REPORTERS.add(String(u.userId || userKey(u.username)));
       } else {
         VIEWERS.delete(uid);
         if (VIEWERS.size === 0 && MONITOR.size === 0) REPORTERS.clear();
@@ -526,75 +575,46 @@ app.use(async (req, res) => {
       return sendJSON(res, 200, { ok: true, active: Boolean(body.active), monitorAllActive: VIEWERS.size > 0 });
     }
 
-    // REPORT: relatório do estado do cliente, usado pelo monitoramento.
+    // REPORT
     if (path === '/report' && method === 'POST') {
-      const body = await readPostBody(req, res);
-      if (!body) return;
+      const body = readPostBody(req);
       if (!body.data || typeof body.data !== 'object') return sendJSON(res, 400, { ok: false, error: 'data obrigatório.' });
-
       cleanupReports();
-      REPORTS.push({
-        ts: Date.now(),
-        type: String(body.reportType || 'all'),
-        uid: String(body.data.uid || ''),
-        user: String(body.data.user || ''),
-        data: body.data
-      });
+      REPORTS.push({ ts: Date.now(), type: String(body.reportType || 'all'), uid: String(body.data.uid || ''), user: String(body.data.user || ''), data: body.data });
       if (REPORTS.length > MAX_REPORTS) REPORTS.splice(0, REPORTS.length - MAX_REPORTS);
       return sendJSON(res, 200, { ok: true });
     }
 
-    // ADMIN STATE: usado pelo seletor de jogadores do painel.
+    // ADMIN STATE
     if (path === '/admin/state' && method === 'GET') {
       if (!isAdminRequest(req)) return sendJSON(res, 403, { ok: false, error: 'Sem permissão.' });
-
       const users = [];
-      for (const user of USERS.values()) {
-        users.push({
-          username: user.username,
-          userId: user.userId,
-          online: isOnline(user),
-          banned: Boolean(user.banned)
-        });
-      }
-
+      for (const u of USERS.values()) users.push({ username: u.username, userId: u.userId, online: isOnline(u), banned: Boolean(u.banned) });
       return sendJSON(res, 200, {
-        ok: true,
-        users,
+        ok: true, users,
         messages: MSGS.slice(-50),
         events: DAMAGE_EVENTS.slice(-50),
-        damageToggleActive,
-        friendsDamageEnabled,
-        visualSyncActive,
-        monitoring: [...MONITOR.entries()].map(([adminUid, targets]) => ({ admin: adminUid, targets: [...targets] })),
+        damageToggleActive, friendsDamageEnabled, visualSyncActive,
+        monitoring: [...MONITOR.entries()].map(([a, t]) => ({ admin: a, targets: [...t] })),
         viewers: [...VIEWERS],
-        clearEpoch,
-        serverStartTime: startTime,
-        online: onlineCount()
+        clearEpoch, serverStartTime: startTime, online: onlineCount()
       });
     }
 
     return sendJSON(res, 404, { ok: false, error: 'Not found' });
   } catch (error) {
-    console.error('[INK SERVER] Erro:', error && error.stack ? error.stack : error);
-    return sendJSON(res, 500, { ok: false, error: 'Erro interno do servidor.' });
+    console.error('[INK SERVER]', error && error.stack ? error.stack : error);
+    return sendJSON(res, 500, { ok: false, error: 'Erro interno.' });
   }
 });
 
-// Erros do parser JSON do Express (JSON inválido ou corpo acima do limite).
+// Erros JSON
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
-
   const tooLarge = error && (error.type === 'entity.too.large' || error.status === 413);
   const invalidJson = error instanceof SyntaxError && error.status === 400;
   const status = tooLarge ? 413 : (invalidJson ? 400 : 500);
-  const message = tooLarge
-    ? 'Corpo da requisição muito grande.'
-    : (invalidJson ? 'JSON inválido.' : 'Erro interno do servidor.');
-
-  if (status === 500) {
-    console.error('[INK SERVER] Erro:', error && error.stack ? error.stack : error);
-  }
+  const message = tooLarge ? 'Corpo muito grande.' : (invalidJson ? 'JSON inválido.' : 'Erro interno.');
   return sendJSON(res, status, { ok: false, error: message });
 });
 
@@ -602,5 +622,5 @@ app.listen(PORT, () => {
   console.log(`🌐 INK Global Chat na porta ${PORT}`);
   console.log(`👑 Admin: ${ADMIN}`);
   console.log('🔑 Chave administrativa carregada.');
-  console.log('✅ Express + CORS carregados - pronto para Render!');
+  console.log('✅ Express + CORS — pronto para Render!');
 });
