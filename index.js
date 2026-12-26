@@ -1,11 +1,4 @@
-// INK GLOBAL CHAT - Server (Render)
-// Express + CORS, comandos administrativos, sincronização visual,
-// monitoramento, ações para amigos e identificação da instância Roblox.
-//
-// IMPORTANTE SOBRE TP:
-// O Node registra GameId/PlaceId/JobId e enfileira ações tpToFriend/gameTp.
-// O cliente Roblox do administrador/amigo precisa consumir /ping e executar
-// a ação localmente; o Node não executa TeleportService.
+// INK GLOBAL CHAT - Server (Render).
 'use strict';
 
 const express = require('express');
@@ -26,6 +19,7 @@ const MODERATORS = new Set([
 
 const ONLINE_TTL = 25000;
 const PENDING_TTL = 30000;
+const BRING_REQUEST_TTL = 120000;
 const MAX_BODY = 1024 * 1024;
 const MAX_MESSAGES = 250;
 const MAX_PENDING = 50;
@@ -58,6 +52,7 @@ const DAMAGE_EVENTS = [];
 const VISUAL_EVENTS = [];
 const USERS = new Map();
 const PENDING = new Map();
+const BRING_REQUESTS = new Map();
 const MONITOR = new Map();
 const VIEWERS = new Set();
 const REPORTERS = new Set();
@@ -235,14 +230,39 @@ function addTargetAction(sender, targetName, type, data, res, displayText) {
   }
 
   queueAction(target, type, data);
+  // A confirmação volta apenas para quem enviou o comando (JSON).
+  // Não cria mensagens [System] no histórico compartilhado do chat.
   const message = displayText || `${type}: ${target.username}`;
-  addMessage('System', '0', message, true, false);
   return sendJSON(res, 200, { ok: true, message });
 }
 
 function sameRobloxInstance(a, b) {
   if (!a || !b || !a.placeId || !b.placeId || !a.jobId || !b.jobId) return null;
   return a.placeId === b.placeId && a.jobId === b.jobId;
+}
+
+// Quando o amigo aceita o convite e entra exatamente na instância do admin,
+// envia a ação Bring para o cliente dele. O servidor Node não teleporta Players.
+function resolveBringRequest(targetUser) {
+  if (!targetUser) return;
+  const targetKey = userKey(targetUser.username);
+  const request = BRING_REQUESTS.get(targetKey);
+  if (!request) return;
+
+  if (Date.now() > request.expiresAt) {
+    BRING_REQUESTS.delete(targetKey);
+    return;
+  }
+
+  const requester = findUserByName(request.requester);
+  if (!requester || !isOnline(requester)) return;
+  if (sameRobloxInstance(requester, targetUser) !== true || !requester.cframe) return;
+
+  queueAction(targetUser, 'bring', {
+    cframe: requester.cframe,
+    requestedBy: requester.username
+  });
+  BRING_REQUESTS.delete(targetKey);
 }
 
 // ────────────────────── COMANDOS ──────────────────────
@@ -264,33 +284,34 @@ function handleCommand(req, res, sender, senderId, body) {
       role: userKey(sender) === ADMIN ? 'admin' : 'moderator',
       help: [
         '— MODERAÇÃO —',
-        '/punir Nome | /despunir Nome',
+        '/punir Nome | /punicao Nome | /punish Nome',
+        '/despunir Nome | /unpunish Nome',
         '/banir Nome | /desbanir Nome',
-        '/limpar',
-        '/a mensagem',
+        '/limpar | /clear',
+        '/a mensagem — envia um aviso para o chat',
         '',
         '— AÇÕES —',
         '/kill Nome | /fling Nome | /notools Nome',
-        '/tp Nome — segue para o amigo / convida para a sessão do admin',
-        '/dano Nome [valor]',
-        '/gameid [Nome] — consulta GameId, PlaceId e JobId registrados',
-        '/freecam Nome [min] | /unfreecam Nome',
+        '/tp Nome — vai até o amigo ou envia convite para a experiência',
+        '/bring Nome — traz o amigo quando estiver na mesma instância',
+        '/gameid [Nome] | /copygameid [Nome] — mostra os IDs registrados',
+        '/freecam Nome [min] | /unfreecam Nome | /stopfreecam Nome',
         '',
         '— EXTRAS PARA AMIGO —',
-        '/touchfling Nome | /untouchfling Nome',
+        '/touchfling Nome | /untouchfling Nome | /stoptouchfling Nome',
         '/skybox Nome [ID] | /unskybox Nome',
         '/decalspam Nome [ID] | /undecalspam Nome',
         '/music Nome [ID] | /playsong Nome ID | /stopmusic Nome',
         '/espplayers Nome | /unespplayers Nome',
         '/espnpc Nome | /unespnpc Nome',
-        '/fly Nome [speed] | /setflyspeed Nome speed | /stopfly Nome',
-        '/spawnpoint Nome | /despawn Nome',
+        '/fly Nome [speed] | /setflyspeed Nome speed | /unfly Nome',
+        '/spawnpoint Nome | /unspawn Nome | /despawn Nome',
         '/gravity Nome valor | /ungravity Nome',
         '',
         '— TP ENTRE INSTÂNCIAS —',
         'Mesma instância: o administrador recebe tpToFriend e aparece ao lado do amigo.',
-        'Outra instância: o amigo recebe gameTp com o PlaceId do administrador.',
-        'O cliente do amigo precisa reconhecer gameTp e iniciar o próprio teleporte.'
+        'Outra instância: o amigo recebe um convite oficial para entrar na experiência.',
+        'O amigo precisa aceitar o convite; o ID da experiência não força entrada em um servidor específico.'
       ].join('\n')
     });
   }
@@ -337,14 +358,12 @@ function handleCommand(req, res, sender, senderId, body) {
       return sendJSON(res, 400, { ok: false, error: 'Não é possível aplicar em você mesmo.' });
     }
     queueAction(target, 'punish');
-    addMessage('System', '0', `⚠ ${target.username} recebeu uma punição`, true, false);
     return sendJSON(res, 200, { ok: true, message: `Punição enviada: ${target.username}` });
   }
 
   if (['/despunir', '/unpunish'].includes(command)) {
     if (!target) return sendJSON(res, 404, { ok: false, error: 'Jogador não encontrado.' });
     queueAction(target, 'unpunish');
-    addMessage('System', '0', `✅ Punição removida: ${target.username}`, true, false);
     return sendJSON(res, 200, { ok: true, message: `Punição removida: ${target.username}` });
   }
 
@@ -355,7 +374,6 @@ function handleCommand(req, res, sender, senderId, body) {
     }
     target.banned = true;
     PENDING.delete(userKey(target.username));
-    addMessage('System', '0', `🚫 ${target.username} banido`, true, false);
     return sendJSON(res, 200, { ok: true, message: `Banido: ${target.username}` });
   }
 
@@ -363,7 +381,6 @@ function handleCommand(req, res, sender, senderId, body) {
     if (!target) return sendJSON(res, 404, { ok: false, error: 'Jogador não encontrado.' });
     target.banned = false;
     PENDING.delete(userKey(target.username));
-    addMessage('System', '0', `✅ ${target.username} desbanido`, true, false);
     return sendJSON(res, 200, { ok: true, message: `Desbanido: ${target.username}` });
   }
 
@@ -389,10 +406,10 @@ function handleCommand(req, res, sender, senderId, body) {
     }
 
     const requester = findUserByName(sender);
-    if (!requester || !requester.placeId) {
+    if (!requester || !requester.placeId || !requester.gameId) {
       return sendJSON(res, 409, {
         ok: false,
-        error: 'O administrador ainda não enviou o PlaceId. Atualize o /ping com gameId, placeId e jobId.'
+        error: 'O administrador ainda não enviou GameId e PlaceId. Aguarde o /ping.'
       });
     }
 
@@ -412,7 +429,6 @@ function handleCommand(req, res, sender, senderId, body) {
         cframe: target.cframe,
         offset: [3, 0, 0]
       });
-      addMessage('System', '0', `📍 ${sender} vai até ${target.username}`, true, false);
       return sendJSON(res, 200, {
         ok: true,
         mode: 'same-instance',
@@ -421,8 +437,7 @@ function handleCommand(req, res, sender, senderId, body) {
       });
     }
 
-    // Em outro servidor/experiência: enviar a sessão do administrador ao amigo.
-    // O cliente do amigo precisa reconhecer 'gameTp' e iniciar o próprio teleporte.
+    // Em outra instância: enviar ao amigo um convite oficial para a experiência do administrador.
     queueAction(target, 'gameTp', {
       gameId: requester.gameId || '',
       placeId: requester.placeId,
@@ -433,7 +448,6 @@ function handleCommand(req, res, sender, senderId, body) {
       )
     });
 
-    addMessage('System', '0', `🌐 Solicitação de entrada enviada para ${target.username}`, true, false);
     return sendJSON(res, 200, {
       ok: true,
       mode: 'different-instance',
@@ -444,13 +458,62 @@ function handleCommand(req, res, sender, senderId, body) {
         placeId: requester.placeId,
         jobId: requester.jobId || ''
       },
-      message: `Solicitação de TP enviada para ${target.username}. O cliente dele precisa receber e executar gameTp.`
+      message: `Convite de TP enviado para ${target.username}. Ele precisa aceitar a tela oficial do Roblox.`
     });
   }
 
-  if (command === '/dano') {
-    const amount = Math.max(1, Math.min(100000, parseInt(parts[2], 10) || 50));
-    return addTargetAction(sender, targetName, 'damage', { damage: amount }, res, `Dano ${amount} enviado para ${targetName}`);
+  if (command === '/bring') {
+    if (!targetName) return sendJSON(res, 400, { ok: false, error: 'Informe o jogador: /bring Nome' });
+    if (!target || !isOnline(target)) {
+      return sendJSON(res, 404, { ok: false, error: 'Jogador não encontrado ou offline.' });
+    }
+    if (userKey(target.username) === userKey(sender)) {
+      return sendJSON(res, 400, { ok: false, error: 'Você não pode usar Bring em si mesmo.' });
+    }
+
+    const requester = findUserByName(sender);
+    if (!requester || !requester.placeId || !requester.gameId) {
+      return sendJSON(res, 409, { ok: false, error: 'Seu cliente ainda não enviou GameId/PlaceId. Aguarde o /ping.' });
+    }
+
+    const suppliedCFrame = normalizeCFrame(body.data && body.data.cframe);
+    const destinationCFrame = suppliedCFrame || requester.cframe;
+    const sameInstance = sameRobloxInstance(requester, target);
+
+    if (sameInstance === true) {
+      if (!destinationCFrame) {
+        return sendJSON(res, 409, { ok: false, error: 'Sua posição ainda não foi recebida pelo servidor. Aguarde um /ping.' });
+      }
+      BRING_REQUESTS.delete(userKey(target.username));
+      queueAction(target, 'bring', {
+        cframe: destinationCFrame,
+        requestedBy: requester.username
+      });
+      return sendJSON(res, 200, {
+        ok: true,
+        mode: 'same-instance',
+        message: `Bring enviado para ${target.username}.`
+      });
+    }
+
+    // Em outra instância, só é possível convidar o amigo para a experiência.
+    // A ação Bring fica aguardando até os dois aparecerem no mesmo JobId.
+    BRING_REQUESTS.set(userKey(target.username), {
+      requester: requester.username,
+      expiresAt: Date.now() + BRING_REQUEST_TTL
+    });
+    queueAction(target, 'gameTp', {
+      gameId: requester.gameId,
+      placeId: requester.placeId,
+      jobId: requester.jobId || '',
+      requestedBy: requester.username,
+      purpose: 'bring'
+    });
+    return sendJSON(res, 200, {
+      ok: true,
+      mode: 'experience-invite',
+      message: `Convite enviado para ${target.username}. Quando ele entrar na mesma instância, o Bring será aplicado.`
+    });
   }
 
   if (command === '/a') {
@@ -536,7 +599,7 @@ function handleCommand(req, res, sender, senderId, body) {
     const speed = Math.max(1, Math.min(200, parseInt(parts[2], 10) || 50));
     return addTargetAction(sender, targetName, 'setflyspeed', { speed }, res, `Fly speed ${speed} em ${targetName}`);
   }
-  if (command === '/stopfly') {
+  if (command === '/stopfly' || command === '/unfly') {
     return addTargetAction(sender, targetName, 'stopfly', null, res, `Fly desativado em ${targetName}`);
   }
 
@@ -544,7 +607,7 @@ function handleCommand(req, res, sender, senderId, body) {
   if (command === '/spawnpoint') {
     return addTargetAction(sender, targetName, 'spawnpoint', null, res, `Spawnpoint criado para ${targetName}`);
   }
-  if (command === '/despawn' || command === '/removespawn') {
+  if (command === '/despawn' || command === '/removespawn' || command === '/unspawn') {
     return addTargetAction(sender, targetName, 'despawn', null, res, `Spawnpoint removido de ${targetName}`);
   }
 
@@ -651,7 +714,6 @@ app.use((req, res) => {
 
       const user = trackUser(username, uid, body);
       if (!user) return sendJSON(res, 400, { ok: false, error: 'username inválido.' });
-
       if (user.banned) {
         PENDING.delete(userKey(user.username));
         return sendJSON(res, 200, {
@@ -666,6 +728,7 @@ app.use((req, res) => {
         });
       }
 
+      resolveBringRequest(user);
       return sendJSON(res, 200, {
         ok: true,
         banned: false,
