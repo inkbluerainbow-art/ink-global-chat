@@ -1,4 +1,4 @@
-// INK GLOBAL CHAT - Server (Render).
+// INK GLOBAL CHAT - Server.
 'use strict';
 
 const express = require('express');
@@ -165,12 +165,17 @@ function queueAction(user, type, data) {
   if (!user) return false;
   const key = userKey(user.username);
   let list = PENDING.get(key);
-  if (!list) {
-    list = [];
-    PENDING.set(key, list);
+  if (!list) list = [];
+
+  // TouchFling é um estado liga/desliga: a última ordem substitui ordens
+  // anteriores ainda não consumidas, evitando que um Apply atrasado reative.
+  if (type === 'touchfling' || type === 'untouchfling') {
+    list = list.filter(action => action.type !== 'touchfling' && action.type !== 'untouchfling');
   }
+
   if (list.length >= MAX_PENDING) list.shift();
   list.push({ type, data: data || null, ts: Date.now() });
+  PENDING.set(key, list);
   return true;
 }
 
