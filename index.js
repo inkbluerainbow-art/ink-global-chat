@@ -12,7 +12,7 @@ const KEY = String(process.env.ADMIN_API_KEY || 'inktale');
 // Moderadores solicitados. O nome é comparado sem diferenciar maiúsculas/minúsculas.
 const MODERATORS = new Set([
   'outerinkblue',
-  'dueieid',
+  'dueieidjf',
   'willin6628',
   'inkblueguardian'
 ]);
@@ -472,17 +472,33 @@ function handleCommand(req, res, sender, senderId, body) {
     }
 
     const requester = findUserByName(sender);
-    if (!requester || !requester.placeId || !requester.gameId) {
-      return sendJSON(res, 409, { ok: false, error: 'Seu cliente ainda não enviou GameId/PlaceId. Aguarde o /ping.' });
+    const bringData = body.data && typeof body.data === 'object' ? body.data : {};
+    const gameId = cleanId(bringData.gameId) || (requester && requester.gameId) || '';
+    const placeId = cleanId(bringData.placeId) || (requester && requester.placeId) || '';
+    const jobId = cleanId(bringData.jobId) || (requester && requester.jobId) || '';
+
+    if (!requester || !gameId) {
+      return sendJSON(res, 409, {
+        ok: false,
+        error: 'GameId não recebido. Use CopyGameID ou aguarde o próximo /ping.'
+      });
     }
 
-    const suppliedCFrame = normalizeCFrame(body.data && body.data.cframe);
+    // Atualiza a sessão do remetente com os IDs enviados junto ao clique em Bring.
+    requester.gameId = gameId;
+    if (placeId) requester.placeId = placeId;
+    if (jobId) requester.jobId = jobId;
+
+    const suppliedCFrame = normalizeCFrame(bringData.cframe);
     const destinationCFrame = suppliedCFrame || requester.cframe;
     const sameInstance = sameRobloxInstance(requester, target);
 
     if (sameInstance === true) {
       if (!destinationCFrame) {
-        return sendJSON(res, 409, { ok: false, error: 'Sua posição ainda não foi recebida pelo servidor. Aguarde um /ping.' });
+        return sendJSON(res, 409, {
+          ok: false,
+          error: 'Sua posição ainda não foi recebida. Aguarde o próximo /ping.'
+        });
       }
       BRING_REQUESTS.delete(userKey(target.username));
       queueAction(target, 'bring', {
@@ -496,23 +512,25 @@ function handleCommand(req, res, sender, senderId, body) {
       });
     }
 
-    // Em outra instância, só é possível convidar o amigo para a experiência.
-    // A ação Bring fica aguardando até os dois aparecerem no mesmo JobId.
+    // Outra instância/experiência: envia o GameId copiado pelo Admin ao ChatFriend.
+    // O amigo confirma em "Entrar"; o ChatFriend resolve rootPlaceId e solicita o teleporte.
     BRING_REQUESTS.set(userKey(target.username), {
       requester: requester.username,
       expiresAt: Date.now() + BRING_REQUEST_TTL
     });
     queueAction(target, 'gameTp', {
-      gameId: requester.gameId,
-      placeId: requester.placeId,
-      jobId: requester.jobId || '',
+      gameId,
+      placeId,
+      jobId,
       requestedBy: requester.username,
       purpose: 'bring'
     });
     return sendJSON(res, 200, {
       ok: true,
       mode: 'experience-invite',
-      message: `Convite enviado para ${target.username}. Quando ele entrar na mesma instância, o Bring será aplicado.`
+      target: target.username,
+      destination: { gameId, placeId, jobId },
+      message: `GameId enviado para ${target.username}. Ele pode confirmar a entrada pelo ChatFriend.`
     });
   }
 
