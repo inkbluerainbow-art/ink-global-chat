@@ -12,7 +12,7 @@ const KEY = String(process.env.ADMIN_API_KEY || 'inktale');
 // Moderadores solicitados. O nome é comparado sem diferenciar maiúsculas/minúsculas.
 const MODERATORS = new Set([
   'outerinkblue',
-  'dueieid',
+  'dueieidjf',
   'willin6628',
   'inkblueguardian'
 ]);
