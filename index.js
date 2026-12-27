@@ -1,4 +1,4 @@
-// INK GLOBAL CHAT - Server.
+// INK GLOBAL CHAT - Server (Render).
 'use strict';
 
 const express = require('express');
@@ -12,7 +12,7 @@ const KEY = String(process.env.ADMIN_API_KEY || 'inktale');
 // Moderadores solicitados. O nome é comparado sem diferenciar maiúsculas/minúsculas.
 const MODERATORS = new Set([
   'outerinkblue',
-  'dueieidjf',
+  'dueieid',
   'willin6628',
   'inkblueguardian'
 ]);
@@ -106,6 +106,7 @@ function trackUser(username, userId, session = {}) {
   if (!user) {
     user = {
       username: name,
+      displayName: name,
       userId: cleanId(userId),
       gameId: '',       // Universe ID (game.GameId)
       placeId: '',      // Place ID (game.PlaceId)
@@ -122,8 +123,10 @@ function trackUser(username, userId, session = {}) {
     user.userId = cleanId(userId);
   }
 
-  // Atualiza os IDs apenas quando o cliente realmente os envia.
+  // Atualiza o apelido (DisplayName) e os IDs enviados pelo cliente Roblox.
   if (session && typeof session === 'object') {
+    const displayName = String(session.displayName || '').trim().slice(0, 40);
+    if (displayName) user.displayName = displayName;
     const gameId = cleanId(session.gameId);
     const placeId = cleanId(session.placeId);
     const jobId = cleanId(session.jobId);
@@ -195,10 +198,12 @@ function normalizeCFrame(value) {
   return cframe.every(Number.isFinite) ? cframe : null;
 }
 
-function addMessage(sender, senderId, message, isSystem, clear) {
+function addMessage(sender, senderId, message, isSystem, clear, displayName) {
+  const safeSender = String(sender || 'System');
   const item = {
     id: ++msgIdx,
-    sender: String(sender || 'System'),
+    sender: safeSender,
+    displayName: String(displayName || findUserByName(safeSender)?.displayName || safeSender).slice(0, 40),
     senderId: String(senderId || '0'),
     message: String(message || '').slice(0, 500),
     isCommand: Boolean(isSystem),
@@ -672,12 +677,17 @@ app.use((req, res) => {
     if (path === '/get' && method === 'GET') {
       const queryUser = url.searchParams.get('user') || '';
       const queryUid = url.searchParams.get('uid') || '';
+      const queryAfter = Number(url.searchParams.get('after') || 0);
       const session = {
+        displayName: url.searchParams.get('displayName') || '',
         gameId: url.searchParams.get('gameId') || '',
         placeId: url.searchParams.get('placeId') || '',
         jobId: url.searchParams.get('jobId') || ''
       };
       if (queryUser) trackUser(queryUser, queryUid, session);
+      const messageBatch = Number.isSafeInteger(queryAfter) && queryAfter > 0
+        ? MSGS.filter(item => item.id > queryAfter)
+        : MSGS.slice(-60);
 
       cleanupReports();
       let monitorData = null;
@@ -695,7 +705,7 @@ app.use((req, res) => {
       const online = onlineCount();
       return sendJSON(res, 200, {
         ok: true,
-        messages: MSGS.slice(-60),
+        messages: messageBatch,
         damageEvents: DAMAGE_EVENTS.slice(-40),
         visualEvents: VISUAL_EVENTS.slice(-30),
         monitorData: monitorData && monitorData.length ? monitorData : null,
@@ -724,7 +734,7 @@ app.use((req, res) => {
       if (Boolean(body.isCommand) || message.startsWith('/')) {
         return handleCommand(req, res, sender, senderId, { ...body, message });
       }
-      const msg = addMessage(sender, senderId, message, false, false);
+      const msg = addMessage(sender, senderId, message, false, false, body.displayName);
       return sendJSON(res, 200, { ok: true, msg });
     }
 
@@ -889,6 +899,7 @@ app.use((req, res) => {
       for (const user of USERS.values()) {
         users.push({
           username: user.username,
+          displayName: user.displayName || user.username,
           userId: user.userId,
           gameId: user.gameId,
           placeId: user.placeId,
