@@ -4,6 +4,7 @@
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
+const fs = require('fs');
 
 const PORT = Number(process.env.PORT) || 3000;
 const ADMIN = String(process.env.ADMIN_USERNAME || 'inkbluerainbow').trim().toLowerCase();
@@ -19,9 +20,16 @@ const MODERATORS = new Set([
 
 const ONLINE_TTL = 25000;
 const PENDING_TTL = 30000;
-const BRING_REQUEST_TTL = 120000;
+const BRING_REQUEST_TTL = 300000;
 const MAX_BODY = 1024 * 1024;
-const MAX_MESSAGES = 250;
+const MAX_MESSAGES = 1000;
+const GET_MESSAGES = 150;
+
+// Histórico permanente: Upstash Redis (se configurado) ou arquivo local.
+const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL || '';
+const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const DATA_FILE = process.env.DATA_FILE || './chat.json';
+const REDIS_KEY = 'ink:chat';
 const MAX_PENDING = 50;
 const MAX_DAMAGE_EVENTS = 200;
 const MAX_VISUAL_EVENTS = 150;
@@ -36,11 +44,13 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'x-admin-api-key'],
   optionsSuccessStatus: 204
 }));
-app.use(express.json({ limit: MAX_BODY }));
+// Aceita JSON mesmo se o executor não enviar Content-Type.
+app.use(express.json({ limit: MAX_BODY, type: () => true }));
 
 const startTime = Date.now();
 let clearEpoch = 1;
-let msgIdx = 0;
+// Começa pelo relógio: os IDs continuam crescendo após reiniciar.
+let msgIdx = Date.now();
 let dmgIdx = 0;
 let visualIdx = 0;
 let damageToggleActive = false;
@@ -59,6 +69,40 @@ const REPORTERS = new Set();
 const REPORTS = [];
 
 // ────────────────────── HELPERS ──────────────────────
+
+async function redis(command) {
+  const r = await fetch(REDIS_URL, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${REDIS_TOKEN}` },
+    body: JSON.stringify(command),
+    signal: AbortSignal.timeout(8000)
+  });
+  const data = await r.json();
+  if (!r.ok || data.error) throw new Error(data.error || `Redis HTTP ${r.status}`);
+  return data.result;
+}
+
+async function loadChat() {
+  let raw = null;
+  if (REDIS_URL) raw = await redis(['GET', REDIS_KEY]);
+  else if (fs.existsSync(DATA_FILE)) raw = fs.readFileSync(DATA_FILE, 'utf8');
+  if (!raw) return;
+  const data = JSON.parse(raw);
+  MSGS.push(...(data.messages || []).slice(-MAX_MESSAGES));
+  clearEpoch = data.clearEpoch || 1;
+  for (const m of MSGS) msgIdx = Math.max(msgIdx, m.id);
+}
+
+let saveQueue = Promise.resolve();
+function saveChat() {
+  // Gravações em fila, para uma antiga nunca sobrescrever uma nova.
+  saveQueue = saveQueue.then(async () => {
+    const raw = JSON.stringify({ clearEpoch, messages: MSGS });
+    if (REDIS_URL) await redis(['SET', REDIS_KEY, raw]);
+    else await fs.promises.writeFile(DATA_FILE, raw);
+  }).catch(error => console.error('[SAVE]', error.message));
+  return saveQueue;
+}
 
 function userKey(name) {
   return String(name || '').trim().toLowerCase();
@@ -106,7 +150,6 @@ function trackUser(username, userId, session = {}) {
   if (!user) {
     user = {
       username: name,
-      displayName: name,
       userId: cleanId(userId),
       gameId: '',       // Universe ID (game.GameId)
       placeId: '',      // Place ID (game.PlaceId)
@@ -123,13 +166,16 @@ function trackUser(username, userId, session = {}) {
     user.userId = cleanId(userId);
   }
 
-  // Atualiza o apelido (DisplayName) e os IDs enviados pelo cliente Roblox.
+  // Atualiza os IDs apenas quando o cliente realmente os envia.
   if (session && typeof session === 'object') {
-    const displayName = String(session.displayName || '').trim().slice(0, 40);
-    if (displayName) user.displayName = displayName;
-    const gameId = cleanId(session.gameId);
-    const placeId = cleanId(session.placeId);
-    const jobId = cleanId(session.jobId);
+    const gameId = cleanId(session.gameId || session.GameId);
+    const placeId = cleanId(session.placeId || session.PlaceId);
+    const jobId = cleanId(session.jobId || session.JobId);
+    // Mudou de lugar/servidor: descarta JobId e posição antigos.
+    const newPlace = placeId && user.placeId && placeId !== user.placeId;
+    const newJob = jobId && user.jobId && jobId !== user.jobId;
+    if (newPlace && !jobId) user.jobId = '';
+    if (newPlace || newJob) user.cframe = null;
     if (gameId) user.gameId = gameId;
     if (placeId) user.placeId = placeId;
     if (jobId) user.jobId = jobId;
@@ -168,17 +214,12 @@ function queueAction(user, type, data) {
   if (!user) return false;
   const key = userKey(user.username);
   let list = PENDING.get(key);
-  if (!list) list = [];
-
-  // TouchFling é um estado liga/desliga: a última ordem substitui ordens
-  // anteriores ainda não consumidas, evitando que um Apply atrasado reative.
-  if (type === 'touchfling' || type === 'untouchfling') {
-    list = list.filter(action => action.type !== 'touchfling' && action.type !== 'untouchfling');
+  if (!list) {
+    list = [];
+    PENDING.set(key, list);
   }
-
   if (list.length >= MAX_PENDING) list.shift();
   list.push({ type, data: data || null, ts: Date.now() });
-  PENDING.set(key, list);
   return true;
 }
 
@@ -198,12 +239,10 @@ function normalizeCFrame(value) {
   return cframe.every(Number.isFinite) ? cframe : null;
 }
 
-function addMessage(sender, senderId, message, isSystem, clear, displayName) {
-  const safeSender = String(sender || 'System');
+function addMessage(sender, senderId, message, isSystem, clear) {
   const item = {
     id: ++msgIdx,
-    sender: safeSender,
-    displayName: String(displayName || findUserByName(safeSender)?.displayName || safeSender).slice(0, 40),
+    sender: String(sender || 'System'),
     senderId: String(senderId || '0'),
     message: String(message || '').slice(0, 500),
     isCommand: Boolean(isSystem),
@@ -212,6 +251,7 @@ function addMessage(sender, senderId, message, isSystem, clear, displayName) {
   };
   MSGS.push(item);
   if (MSGS.length > MAX_MESSAGES) MSGS.splice(0, MSGS.length - MAX_MESSAGES);
+  saveChat();
   return item;
 }
 
@@ -246,6 +286,14 @@ function addTargetAction(sender, targetName, type, data, res, displayText) {
   return sendJSON(res, 200, { ok: true, message });
 }
 
+// Mesmo deslocamento do cbring do IY: Vector3(3, 1, 0).
+function besideCFrame(cframe) {
+  const out = cframe.slice();
+  out[0] += 3;
+  out[1] += 1;
+  return out;
+}
+
 function sameRobloxInstance(a, b) {
   if (!a || !b || !a.placeId || !b.placeId || !a.jobId || !b.jobId) return null;
   return a.placeId === b.placeId && a.jobId === b.jobId;
@@ -269,7 +317,7 @@ function resolveBringRequest(targetUser) {
   if (sameRobloxInstance(requester, targetUser) !== true || !requester.cframe) return;
 
   queueAction(targetUser, 'bring', {
-    cframe: requester.cframe,
+    cframe: besideCFrame(requester.cframe),
     requestedBy: requester.username
   });
   BRING_REQUESTS.delete(targetKey);
@@ -396,7 +444,7 @@ function handleCommand(req, res, sender, senderId, body) {
 
   if (command === '/limpar' || command === '/clear') {
     clearEpoch++;
-    MSGS.length = 0;
+    MSGS.length = 0; // addMessage abaixo salva o chat já limpo
     const msg = addMessage(sender, senderId, '🗑 Chat limpo', true, true);
     return sendJSON(res, 200, { ok: true, msg, message: 'Chat limpo!' });
   }
@@ -495,9 +543,7 @@ function handleCommand(req, res, sender, senderId, body) {
     }
 
     // Atualiza a sessão do remetente com os IDs enviados junto ao clique em Bring.
-    requester.gameId = gameId;
-    if (placeId) requester.placeId = placeId;
-    if (jobId) requester.jobId = jobId;
+    trackUser(sender, senderId, { gameId, placeId, jobId });
 
     const suppliedCFrame = normalizeCFrame(bringData.cframe);
     const destinationCFrame = suppliedCFrame || requester.cframe;
@@ -512,7 +558,7 @@ function handleCommand(req, res, sender, senderId, body) {
       }
       BRING_REQUESTS.delete(userKey(target.username));
       queueAction(target, 'bring', {
-        cframe: destinationCFrame,
+        cframe: besideCFrame(destinationCFrame),
         requestedBy: requester.username
       });
       return sendJSON(res, 200, {
@@ -663,7 +709,7 @@ app.use((req, res) => {
 
   try {
     // HEALTH
-    if ((path === '/' || path === '/health') && method === 'GET') {
+    if ((path === '/' || path === '/health') && (method === 'GET' || method === 'HEAD')) {
       return sendJSON(res, 200, {
         ok: true,
         name: 'INK Global Chat',
@@ -677,17 +723,12 @@ app.use((req, res) => {
     if (path === '/get' && method === 'GET') {
       const queryUser = url.searchParams.get('user') || '';
       const queryUid = url.searchParams.get('uid') || '';
-      const queryAfter = Number(url.searchParams.get('after') || 0);
       const session = {
-        displayName: url.searchParams.get('displayName') || '',
         gameId: url.searchParams.get('gameId') || '',
         placeId: url.searchParams.get('placeId') || '',
         jobId: url.searchParams.get('jobId') || ''
       };
       if (queryUser) trackUser(queryUser, queryUid, session);
-      const messageBatch = Number.isSafeInteger(queryAfter) && queryAfter > 0
-        ? MSGS.filter(item => item.id > queryAfter)
-        : MSGS.slice(-60);
 
       cleanupReports();
       let monitorData = null;
@@ -705,7 +746,7 @@ app.use((req, res) => {
       const online = onlineCount();
       return sendJSON(res, 200, {
         ok: true,
-        messages: messageBatch,
+        messages: MSGS.slice(-GET_MESSAGES),
         damageEvents: DAMAGE_EVENTS.slice(-40),
         visualEvents: VISUAL_EVENTS.slice(-30),
         monitorData: monitorData && monitorData.length ? monitorData : null,
@@ -731,10 +772,10 @@ app.use((req, res) => {
       }
 
       trackUser(sender, senderId, body);
-      if (Boolean(body.isCommand) || message.startsWith('/')) {
+      if (body.isCommand === true || body.isCommand === 'true' || message.startsWith('/')) {
         return handleCommand(req, res, sender, senderId, { ...body, message });
       }
-      const msg = addMessage(sender, senderId, message, false, false, body.displayName);
+      const msg = addMessage(sender, senderId, message, false, false);
       return sendJSON(res, 200, { ok: true, msg });
     }
 
@@ -899,7 +940,6 @@ app.use((req, res) => {
       for (const user of USERS.values()) {
         users.push({
           username: user.username,
-          displayName: user.displayName || user.username,
           userId: user.userId,
           gameId: user.gameId,
           placeId: user.placeId,
@@ -944,10 +984,18 @@ app.use((error, req, res, next) => {
   return sendJSON(res, status, { ok: false, error: message });
 });
 
-app.listen(PORT, () => {
-  console.log(`🌐 INK Global Chat na porta ${PORT}`);
-  console.log(`👑 Admin principal: ${ADMIN}`);
-  console.log(`🛡 Moderadores: ${[...MODERATORS].join(', ')}`);
-  console.log('🔑 Chave administrativa carregada.');
-  console.log('✅ Express + CORS — pronto para Render!');
+process.on('SIGTERM', () => saveQueue.then(() => process.exit(0)));
+
+// Só abre o servidor depois de carregar o histórico (evita sobrescrevê-lo).
+loadChat().then(() => {
+  app.listen(PORT, () => {
+    console.log(`🌐 INK Global Chat na porta ${PORT}`);
+    console.log(`👑 Admin principal: ${ADMIN}`);
+    console.log(`🛡 Moderadores: ${[...MODERATORS].join(', ')}`);
+    console.log('🔑 Chave administrativa carregada.');
+    console.log('✅ Express + CORS — pronto para Render!');
+  });
+}).catch(error => {
+  console.error('Falha ao carregar o histórico:', error.message);
+  process.exit(1);
 });
